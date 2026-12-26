@@ -273,6 +273,7 @@
     flex-direction: row;
     align-items: center;
     flex-wrap: wrap;
+    flex-shrink: 0;
     margin-top: 4px;
 }
 
@@ -360,6 +361,13 @@
 .dennoko-root .dennoko-tl-strip {
     flex-direction: row;
     align-items: stretch;
+    flex-shrink: 0;
+}
+
+.dennoko-root .dennoko-tl-track-row {
+    height: 24px;
+    min-height: 24px;
+    flex-shrink: 0;
 }
 
 .dennoko-root .dennoko-tl-left {
@@ -400,10 +408,25 @@
     margin-top: 0;
 }
 
-.dennoko-root .dennoko-tl-tracks > .unity-scroll-view__content-and-vertical-scroll-container,
-.dennoko-root .dennoko-tl-tracks #unity-content-viewport,
-.dennoko-root .dennoko-tl-tracks #unity-content-container {
+.dennoko-root .dennoko-tl-tracks--detached {
     flex-grow: 1;
+    flex-shrink: 1;
+    flex-basis: 0;
+    min-height: 0;
+}
+
+.dennoko-root .dennoko-tl-tracks--detached > .unity-scroll-view__content-and-vertical-scroll-container,
+.dennoko-root .dennoko-tl-tracks--detached #unity-content-viewport {
+    flex-grow: 1;
+    flex-shrink: 1;
+    flex-basis: 0;
+    min-height: 0;
+}
+
+.dennoko-root .dennoko-tl-tracks--detached #unity-content-container {
+    flex-grow: 0;
+    flex-shrink: 0;
+    min-height: 100%;
 }
 
 .dennoko-root .dennoko-tl-tracks #unity-content-container > * {
@@ -454,9 +477,15 @@
 }
 
 .dennoko-root .unity-button.dennoko-tl-key-btn {
-    width: 25px;
+    width: 22px;
     flex-shrink: 0;
     color: var(--dennoko-text-secondary);
+}
+
+.dennoko-root .unity-button.dennoko-tl-del-btn {
+    width: 22px;
+    flex-shrink: 0;
+    margin-right: 6px;
 }
 
 /* ズームコントロール（ルーラー左パネル） */
@@ -464,12 +493,29 @@
     flex-direction: column;
     justify-content: center;
     padding-left: 4px;
+    padding-right: 6px;
     flex-grow: 1;
+}
+
+.dennoko-root .dennoko-tl-zoom-row {
+    flex-direction: row;
+    align-items: center;
 }
 
 .dennoko-root .dennoko-tl-zoom-pct {
     font-size: 9px;
     color: var(--dennoko-text-tertiary);
+    min-width: 28px;
+    -unity-text-align: middle-center;
+}
+
+.dennoko-root .unity-button.dennoko-tl-zoom-btn {
+    width: 16px;
+    height: 14px;
+    min-height: 0;
+    font-size: 10px;
+    padding: 0;
+    margin: 0 1px;
 }
 
 .dennoko-root .unity-button.dennoko-tl-zoom-reset {
@@ -900,20 +946,19 @@
     flex-grow: 1;
 }
 
-.dennoko-root .dennoko-tlwin-scroll {
+.dennoko-root .dennoko-tlwin-body {
     padding-top: 8px;
     flex-grow: 1;
     flex-shrink: 1;
-}
-
-.dennoko-root .dennoko-tlwin-scroll > .unity-scroll-view__content-and-vertical-scroll-container,
-.dennoko-root .dennoko-tlwin-scroll #unity-content-container {
-    flex-grow: 1;
+    flex-basis: 0;
+    min-height: 0;
 }
 
 .dennoko-root .dennoko-tlwin-host {
     flex-grow: 1;
     flex-shrink: 1;
+    flex-basis: 0;
+    min-height: 0;
 }
 
 /* ─── ポップアップルート ─────────────────────────────────── */

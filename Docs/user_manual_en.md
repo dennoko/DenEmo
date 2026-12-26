@@ -301,7 +301,16 @@ Toggles recording mode. When active, dragging any shape key slider automatically
 #### Timeline Area
 
 **Ruler**
-Shows frame numbers above the track area. Tick density adjusts automatically based on clip length and window width. **Reset Zoom** returns the view to the whole clip (100%).
+Shows frame numbers above the track area. Tick density adjusts automatically based on clip length and window width.
+
+**Zoom & Scroll**
+Zoom in/out up to 50x using the `−` / `+` buttons at the top-left of the ruler or mouse wheel:
+
+- **Mouse wheel on ruler / scrubber** (detached window): zooms in/out centered on the cursor.
+- **Ctrl + Wheel** (Cmd + Wheel on macOS): zooms in embedded mode and over the track lanes (avoids conflicting with vertical scrolling).
+- **`−` / `+` buttons**: zooms in/out around the current playhead (or view center).
+- **Reset Zoom**: returns the view to the whole clip (100%).
+- **Horizontal scrollbar**: appears below the scrubber while zoomed in.
 
 **Scrubber**
 The thin bar just below the ruler. Click or drag anywhere on it to move the playhead. The mesh preview updates in real time.

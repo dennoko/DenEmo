@@ -5,8 +5,8 @@
         <ui:Button name="tlwin-open-main" text="Open DenEmo Window" class="dennoko-button-secondary" />
     </ui:VisualElement>
 
-    <!-- タイムライン表示領域（C# が TimelineUITKView を構築） -->
-    <ui:ScrollView name="tlwin-scroll" class="dennoko-scroll dennoko-tlwin-scroll">
+    <!-- タイムライン表示領域（C# が TimelineUITKView を構築。縦スクロールは内部のトラック ScrollView が担う） -->
+    <ui:VisualElement name="tlwin-body" class="dennoko-tlwin-body">
         <ui:VisualElement name="tlwin-host" class="dennoko-tlwin-host" />
-    </ui:ScrollView>
+    </ui:VisualElement>
 </ui:UXML>

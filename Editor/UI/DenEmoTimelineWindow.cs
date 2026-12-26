@@ -17,7 +17,7 @@ namespace DenEmo.UI
         private VisualElement _noticeBox;
         private Label         _noticeLabel;
         private Button        _openMainButton;
-        private ScrollView    _scroll;
+        private VisualElement _bodyContainer;
         private VisualElement _host;
 
         private TimelineUITKView _view;
@@ -43,7 +43,7 @@ namespace DenEmo.UI
             _noticeBox      = root.Q<VisualElement>("tlwin-notice");
             _noticeLabel    = root.Q<Label>("tlwin-notice-label");
             _openMainButton = root.Q<Button>("tlwin-open-main");
-            _scroll         = root.Q<ScrollView>("tlwin-scroll");
+            _bodyContainer  = root.Q<VisualElement>("tlwin-body");
             _host           = root.Q<VisualElement>("tlwin-host");
 
             _openMainButton.clicked += () => DenEmoWindow.ShowWindow();
@@ -60,8 +60,8 @@ namespace DenEmo.UI
             // プレビュー整合のため、本体が開いていて Animation モードのときのみタイムラインを表示する
             bool available = main != null && main.IsAnimationModeActive;
 
-            _noticeBox.style.display = available ? DisplayStyle.None : DisplayStyle.Flex;
-            _scroll.style.display    = available ? DisplayStyle.Flex : DisplayStyle.None;
+            _noticeBox.style.display     = available ? DisplayStyle.None : DisplayStyle.Flex;
+            _bodyContainer.style.display = available ? DisplayStyle.Flex : DisplayStyle.None;
             _noticeLabel.text        = DenEmoLoc.T("ui.timeline.window.notOpen");
             _openMainButton.text     = DenEmoLoc.T("ui.timeline.window.open");
 

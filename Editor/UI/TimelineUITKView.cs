@@ -26,11 +26,13 @@ namespace DenEmo.UI
         private const float SCROLLBAR_HEIGHT = 10f;
         private const float TRACK_ROW_HEIGHT = 24f;
         private const float RIGHT_PADDING    = 16f;
+        private const float LANE_PAD_X       = 8f;
         private const float DIAMOND_SIZE     = 5f;
         private const float MAX_TRACKS_HEIGHT = 160f;
         private const float ACTION_ROW_HEIGHT = 14f;
         private const float ACTION_KEY_WIDTH = 20f;
         private const float MIN_VIEW_RANGE   = 1f / 50f;
+        private const float KEY_DRAG_THRESHOLD_PX = 4f;
 
         // ─── Context ──────────────────────────────────────────────────────────
         private AnimationModeUI _mode;
@@ -50,6 +52,8 @@ namespace DenEmo.UI
         private bool   _draggingLabelWidth;
 
         private bool   _draggingKey;
+        private bool   _dragKeyMoved;
+        private float  _dragStartX;
         private int    _dragFrame = -1;
         private string _dragShape;
         private bool   _dragUndoRecorded;
@@ -80,7 +84,7 @@ namespace DenEmo.UI
         private Button       _recButton;
 
         private Label         _zoomLabel;
-        private Button        _zoomReset;
+        private Button        _zoomOutBtn, _zoomInBtn, _zoomReset;
         private VisualElement _rulerLane, _scrubLane, _scrollbarLane;
         private ScrollView    _tracksScroll;
         private Label         _noTracksLabel;
@@ -190,10 +194,14 @@ namespace DenEmo.UI
 
             if (_isSeparateWindow)
             {
-                _root.style.flexGrow = 1f;
+                _root.style.flexGrow   = 1f;
                 _root.style.flexShrink = 1f;
-                _body.style.flexGrow = 1f;
+                _root.style.flexBasis  = 0f;
+                _root.style.minHeight  = 0f;
+                _body.style.flexGrow   = 1f;
                 _body.style.flexShrink = 1f;
+                _body.style.flexBasis  = 0f;
+                _body.style.minHeight  = 0f;
             }
 
             BuildTransportRow();
@@ -382,18 +390,28 @@ namespace DenEmo.UI
             area.AddToClassList("dennoko-tl-area");
             if (_isSeparateWindow)
             {
-                area.style.flexGrow = 1f;
+                area.style.flexGrow   = 1f;
                 area.style.flexShrink = 1f;
+                area.style.flexBasis  = 0f;
+                area.style.minHeight  = 0f;
             }
 
             // ── ルーラー行 ──
             var rulerRow = Strip(out var rulerLeft);
             var zoomBox = new VisualElement(); zoomBox.AddToClassList("dennoko-tl-zoombox");
+            var zoomRow = new VisualElement(); zoomRow.AddToClassList("dennoko-tl-zoom-row");
+            _zoomOutBtn = new Button(() => ZoomCentered(1.35f)) { text = "−" };
+            _zoomOutBtn.AddToClassList("dennoko-icon-button");
+            _zoomOutBtn.AddToClassList("dennoko-tl-zoom-btn");
             _zoomLabel = new Label("100%"); _zoomLabel.AddToClassList("dennoko-tl-zoom-pct");
-            _zoomReset = new Button(() => { _viewStart = 0f; _viewEnd = 1f; MarkAllDirty(); }) { };
+            _zoomInBtn = new Button(() => ZoomCentered(1f / 1.35f)) { text = "+" };
+            _zoomInBtn.AddToClassList("dennoko-icon-button");
+            _zoomInBtn.AddToClassList("dennoko-tl-zoom-btn");
+            zoomRow.Add(_zoomOutBtn); zoomRow.Add(_zoomLabel); zoomRow.Add(_zoomInBtn);
+            _zoomReset = new Button(() => { _viewStart = 0f; _viewEnd = 1f; MarkAllDirty(); RefreshValues(); }) { };
             _zoomReset.AddToClassList("dennoko-icon-button");
             _zoomReset.AddToClassList("dennoko-tl-zoom-reset");
-            zoomBox.Add(_zoomLabel); zoomBox.Add(_zoomReset);
+            zoomBox.Add(zoomRow); zoomBox.Add(_zoomReset);
             rulerLeft.Add(zoomBox);
             AddSplitter(rulerLeft);
 
@@ -425,6 +443,8 @@ namespace DenEmo.UI
             // ── トラック ──
             _tracksScroll = new ScrollView();
             _tracksScroll.AddToClassList("dennoko-tl-tracks");
+            if (_isSeparateWindow)
+                _tracksScroll.AddToClassList("dennoko-tl-tracks--detached");
             area.Add(_tracksScroll);
 
             _noTracksLabel = new Label();
@@ -466,6 +486,7 @@ namespace DenEmo.UI
             sp.AddToClassList("dennoko-tl-splitter");
             sp.RegisterCallback<PointerDownEvent>(evt =>
             {
+                if (evt.button != 0) return;
                 _draggingLabelWidth = true;
                 sp.CapturePointer(evt.pointerId);
                 evt.StopPropagation();
@@ -473,6 +494,12 @@ namespace DenEmo.UI
             sp.RegisterCallback<PointerMoveEvent>(evt =>
             {
                 if (!_draggingLabelWidth) return;
+                if ((evt.pressedButtons & 1) == 0)
+                {
+                    _draggingLabelWidth = false;
+                    if (sp.HasPointerCapture(evt.pointerId)) sp.ReleasePointer(evt.pointerId);
+                    return;
+                }
                 _labelWidth = Mathf.Clamp(_labelWidth + evt.deltaPosition.x, 80f, 400f);
                 foreach (var lp in _leftPanels) lp.style.width = _labelWidth;
                 MarkAllDirty();
@@ -482,9 +509,16 @@ namespace DenEmo.UI
             {
                 if (!_draggingLabelWidth) return;
                 _draggingLabelWidth = false;
-                sp.ReleasePointer(evt.pointerId);
+                if (sp.HasPointerCapture(evt.pointerId)) sp.ReleasePointer(evt.pointerId);
                 evt.StopPropagation();
             });
+            sp.RegisterCallback<PointerCancelEvent>(evt =>
+            {
+                if (!_draggingLabelWidth) return;
+                _draggingLabelWidth = false;
+                if (sp.HasPointerCapture(evt.pointerId)) sp.ReleasePointer(evt.pointerId);
+            });
+            sp.RegisterCallback<PointerCaptureOutEvent>(_ => _draggingLabelWidth = false);
             leftPanel.Add(sp);
         }
 
@@ -510,6 +544,8 @@ namespace DenEmo.UI
             _recButton.tooltip  = DenEmoLoc.T("ui.timeline.rec.tip");
             _zoomReset.text     = DenEmoLoc.T("ui.timeline.zoomReset");
             _zoomReset.tooltip  = DenEmoLoc.T("ui.timeline.zoomReset.tip");
+            _zoomInBtn.tooltip  = DenEmoLoc.T("ui.timeline.zoomIn.tip");
+            _zoomOutBtn.tooltip = DenEmoLoc.T("ui.timeline.zoomOut.tip");
             _noTracksLabel.text = DenEmoLoc.T("ui.timeline.noKeys");
             _btnStart.tooltip     = DenEmoLoc.T("ui.timeline.goStart.tip");
             _btnPrevKey.tooltip   = DenEmoLoc.T("ui.timeline.prevKey.tip");
@@ -544,6 +580,10 @@ namespace DenEmo.UI
 
         private void RebuildTrackRows()
         {
+            _draggingKey  = false;
+            _dragKeyMoved = false;
+            _dragShape    = null;
+
             _tracksScroll.Clear();
             _lanes.RemoveAll(l => l != _rulerLane && l != _scrubLane && l != _scrollbarLane);
             _leftPanels.RemoveAll(lp => lp.ClassListContains("dennoko-tl-track-left"));
@@ -552,11 +592,13 @@ namespace DenEmo.UI
 
             if (_isSeparateWindow)
             {
-                _noTracksLabel.style.display = DisplayStyle.None;
-                _tracksScroll.style.display  = DisplayStyle.Flex;
+                _noTracksLabel.style.display  = DisplayStyle.None;
+                _tracksScroll.style.display   = DisplayStyle.Flex;
                 _tracksScroll.style.maxHeight = StyleKeyword.Null;
-                _tracksScroll.style.flexGrow = 1f;
+                _tracksScroll.style.flexGrow   = 1f;
                 _tracksScroll.style.flexShrink = 1f;
+                _tracksScroll.style.flexBasis  = 0f;
+                _tracksScroll.style.minHeight  = 0f;
             }
             else
             {
@@ -603,6 +645,7 @@ namespace DenEmo.UI
 
             var delBtn = new Button(() => DeleteTrack(shapeName)) { text = "✕", tooltip = DenEmoLoc.T("ui.timeline.deleteTrack.tip") };
             delBtn.AddToClassList("dennoko-icon-button");
+            delBtn.AddToClassList("dennoko-tl-del-btn");
             left.Add(delBtn);
 
             row.Add(left);
@@ -747,14 +790,16 @@ namespace DenEmo.UI
 
         private float TimeToX(float time, float laneW)
         {
-            if (ClipLen <= 0f) return 0f;
-            return (((time / ClipLen) - _viewStart) / ViewRange) * laneW;
+            if (ClipLen <= 0f) return LANE_PAD_X;
+            float usableW = Mathf.Max(1f, laneW - LANE_PAD_X * 2f);
+            return LANE_PAD_X + (((time / ClipLen) - _viewStart) / ViewRange) * usableW;
         }
 
         private float XToTime(float x, float laneW)
         {
             if (laneW <= 0f || ClipLen <= 0f) return 0f;
-            float norm = _viewStart + (x / laneW) * ViewRange;
+            float usableW = Mathf.Max(1f, laneW - LANE_PAD_X * 2f);
+            float norm = _viewStart + ((x - LANE_PAD_X) / usableW) * ViewRange;
             return Mathf.Clamp01(norm) * ClipLen;
         }
 
@@ -1003,6 +1048,12 @@ namespace DenEmo.UI
             lane.RegisterCallback<PointerMoveEvent>(evt =>
             {
                 if (!_draggingScrubber) return;
+                if ((evt.pressedButtons & 1) == 0)
+                {
+                    _draggingScrubber = false;
+                    if (lane.HasPointerCapture(evt.pointerId)) lane.ReleasePointer(evt.pointerId);
+                    return;
+                }
                 SeekFromX(evt.localPosition.x, lane.contentRect.width);
                 evt.StopPropagation();
             });
@@ -1010,9 +1061,16 @@ namespace DenEmo.UI
             {
                 if (!_draggingScrubber) return;
                 _draggingScrubber = false;
-                lane.ReleasePointer(evt.pointerId);
+                if (lane.HasPointerCapture(evt.pointerId)) lane.ReleasePointer(evt.pointerId);
                 evt.StopPropagation();
             });
+            lane.RegisterCallback<PointerCancelEvent>(evt =>
+            {
+                if (!_draggingScrubber) return;
+                _draggingScrubber = false;
+                if (lane.HasPointerCapture(evt.pointerId)) lane.ReleasePointer(evt.pointerId);
+            });
+            lane.RegisterCallback<PointerCaptureOutEvent>(_ => _draggingScrubber = false);
             lane.RegisterCallback<WheelEvent>(evt =>
             {
                 // 外側 ScrollView との競合を避けるため、埋め込み時は Ctrl/Cmd 必須
@@ -1032,10 +1090,28 @@ namespace DenEmo.UI
         private void ZoomAt(float x, float laneW, float deltaY)
         {
             if (laneW <= 0f) return;
-            float mouseNorm = Mathf.Clamp01(_viewStart + (x / laneW) * ViewRange);
+            float usableW = Mathf.Max(1f, laneW - LANE_PAD_X * 2f);
+            float mouseNorm = Mathf.Clamp01(_viewStart + ((x - LANE_PAD_X) / usableW) * ViewRange);
             float zoom = deltaY > 0f ? 1.15f : (1f / 1.15f);
-            float newRange = Mathf.Clamp(ViewRange * zoom, MIN_VIEW_RANGE, 1f);
-            _viewStart = mouseNorm - (mouseNorm - _viewStart) * (newRange / ViewRange);
+            ApplyZoom(mouseNorm, zoom);
+        }
+
+        private void ZoomCentered(float zoomFactor)
+        {
+            float anchor = (_viewStart + _viewEnd) * 0.5f;
+            if (ClipLen > 0f)
+            {
+                float curNorm = Mathf.Clamp01(_mode.ClipModel.CurrentTime / ClipLen);
+                if (curNorm >= _viewStart && curNorm <= _viewEnd)
+                    anchor = curNorm;
+            }
+            ApplyZoom(anchor, zoomFactor);
+        }
+
+        private void ApplyZoom(float anchorNorm, float zoomFactor)
+        {
+            float newRange = Mathf.Clamp(ViewRange * zoomFactor, MIN_VIEW_RANGE, 1f);
+            _viewStart = anchorNorm - (anchorNorm - _viewStart) * (newRange / ViewRange);
             _viewEnd = _viewStart + newRange;
             if (_viewStart < 0f) { _viewEnd -= _viewStart; _viewStart = 0f; }
             if (_viewEnd > 1f) { _viewStart -= (_viewEnd - 1f); _viewEnd = 1f; }
@@ -1063,6 +1139,12 @@ namespace DenEmo.UI
             lane.RegisterCallback<PointerMoveEvent>(evt =>
             {
                 if (!_draggingViewScroll) return;
+                if ((evt.pressedButtons & 1) == 0)
+                {
+                    _draggingViewScroll = false;
+                    if (lane.HasPointerCapture(evt.pointerId)) lane.ReleasePointer(evt.pointerId);
+                    return;
+                }
                 MoveViewScroll(evt.localPosition.x, lane.contentRect.width);
                 evt.StopPropagation();
             });
@@ -1070,9 +1152,16 @@ namespace DenEmo.UI
             {
                 if (!_draggingViewScroll) return;
                 _draggingViewScroll = false;
-                lane.ReleasePointer(evt.pointerId);
+                if (lane.HasPointerCapture(evt.pointerId)) lane.ReleasePointer(evt.pointerId);
                 evt.StopPropagation();
             });
+            lane.RegisterCallback<PointerCancelEvent>(evt =>
+            {
+                if (!_draggingViewScroll) return;
+                _draggingViewScroll = false;
+                if (lane.HasPointerCapture(evt.pointerId)) lane.ReleasePointer(evt.pointerId);
+            });
+            lane.RegisterCallback<PointerCaptureOutEvent>(_ => _draggingViewScroll = false);
         }
 
         private void MoveViewScroll(float mouseX, float w)
@@ -1105,6 +1194,8 @@ namespace DenEmo.UI
                 if (evt.button != 0 || hit < 0) return;
                 float kt = track.KeyTimes[hit];
                 _draggingKey = true;
+                _dragKeyMoved = false;
+                _dragStartX = evt.localPosition.x;
                 _dragFrame = m.TimeToFrame(kt);
                 _dragShape = track.ShapeName;
                 _dragUndoRecorded = false;
@@ -1121,16 +1212,53 @@ namespace DenEmo.UI
             lane.RegisterCallback<PointerMoveEvent>(evt =>
             {
                 if (!_draggingKey || _dragShape != track.ShapeName) { UpdateHoverTip(lane, track, evt.localPosition.x); return; }
+                if ((evt.pressedButtons & 1) == 0)
+                {
+                    EndKeyDrag(lane, evt.pointerId);
+                    return;
+                }
+                if (!_dragKeyMoved)
+                {
+                    if (Mathf.Abs(evt.localPosition.x - _dragStartX) < KEY_DRAG_THRESHOLD_PX) return;
+                    _dragKeyMoved = true;
+                }
                 MoveDraggedKeys(evt.localPosition.x, lane.contentRect.width, track.ShapeName);
                 evt.StopPropagation();
             });
             lane.RegisterCallback<PointerUpEvent>(evt =>
             {
                 if (!_draggingKey) return;
-                _draggingKey = false;
-                lane.ReleasePointer(evt.pointerId);
+                EndKeyDrag(lane, evt.pointerId);
                 evt.StopPropagation();
             });
+            lane.RegisterCallback<PointerCancelEvent>(evt =>
+            {
+                if (!_draggingKey) return;
+                EndKeyDrag(lane, evt.pointerId);
+            });
+            lane.RegisterCallback<PointerCaptureOutEvent>(_ =>
+            {
+                if (!_draggingKey || _dragShape != track.ShapeName) return;
+                _draggingKey = false;
+                _dragKeyMoved = false;
+                _dragShape = null;
+            });
+            lane.RegisterCallback<WheelEvent>(evt =>
+            {
+                // トラック領域は縦スクロールと競合するため、Ctrl/Cmd + ホイールでズームする
+                if (!evt.ctrlKey && !evt.commandKey) return;
+                ZoomAt(evt.localMousePosition.x, lane.contentRect.width, evt.delta.y);
+                evt.StopPropagation();
+            });
+        }
+
+        private void EndKeyDrag(VisualElement element, int pointerId)
+        {
+            _draggingKey = false;
+            _dragKeyMoved = false;
+            _dragShape = null;
+            if (element != null && element.HasPointerCapture(pointerId))
+                element.ReleasePointer(pointerId);
         }
 
         /// <summary>
@@ -1376,6 +1504,7 @@ namespace DenEmo.UI
             {
                 if (evt.button != 0) return;
                 _draggingKey = true;
+                _dragKeyMoved = true;
                 _dragFrame = _mode.ClipModel.TimeToFrame(widget.Time);
                 _dragShape = null;
                 _dragUndoRecorded = false;
@@ -1385,6 +1514,11 @@ namespace DenEmo.UI
             handle.RegisterCallback<PointerMoveEvent>(evt =>
             {
                 if (!_draggingKey || _dragShape != null) return;
+                if ((evt.pressedButtons & 1) == 0)
+                {
+                    EndKeyDrag(handle, evt.pointerId);
+                    return;
+                }
                 float w = _actionLane.contentRect.width;
                 float x = _actionLane.WorldToLocal(new Vector2(evt.position.x, evt.position.y)).x;
                 MoveDraggedKeys(x, w, null);
@@ -1393,9 +1527,19 @@ namespace DenEmo.UI
             handle.RegisterCallback<PointerUpEvent>(evt =>
             {
                 if (!_draggingKey) return;
-                _draggingKey = false;
-                handle.ReleasePointer(evt.pointerId);
+                EndKeyDrag(handle, evt.pointerId);
                 evt.StopPropagation();
+            });
+            handle.RegisterCallback<PointerCancelEvent>(evt =>
+            {
+                if (!_draggingKey) return;
+                EndKeyDrag(handle, evt.pointerId);
+            });
+            handle.RegisterCallback<PointerCaptureOutEvent>(_ =>
+            {
+                if (!_draggingKey || _dragShape != null) return;
+                _draggingKey = false;
+                _dragKeyMoved = false;
             });
         }
 
