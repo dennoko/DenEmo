@@ -16,6 +16,7 @@ namespace DenEmo.UI
     public partial class ShapeKeyListUI
     {
         private const double APPLY_INTERVAL_SEC = 0.05;
+        private const float  VIRTUAL_ROW_HEIGHT = 25f;
         private bool   _throttleActive = false;
         private double _lastApplyTime  = 0;
 
@@ -53,16 +54,37 @@ namespace DenEmo.UI
         private Label           _emptyMessage, _noMatchMessage, _searchCount;
         private Button          _emptyAction, _noMatchClear;
         private ScrollView      _rowsScroll;
+        private VisualElement   _virtualHost;
         private VisualTreeAsset _rowTemplate;
 
-        // ─── Structure diff state ─────────────────────────────────────────────
+        // ─── Structure diff & virtualization state ────────────────────────────
 
-        private readonly List<RowEntry>     _plan          = new List<RowEntry>();
-        private readonly List<RowBinding>   _rowBindings   = new List<RowBinding>();
-        private readonly List<GroupBinding> _groupBindings = new List<GroupBinding>();
-        private int  _planSignature  = 0;
-        private bool _structureDirty = true;
-        private bool _anyDragging    = false;
+        private readonly List<RowEntry>          _plan            = new List<RowEntry>();
+        private readonly List<MeshHeaderBinding> _meshHeaderPool  = new List<MeshHeaderBinding>();
+        private readonly List<GroupBinding>      _groupPool       = new List<GroupBinding>();
+        private readonly List<RowBinding>        _rowPool         = new List<RowBinding>();
+        private readonly List<GroupBinding>      _activeGroups    = new List<GroupBinding>();
+        private readonly List<RowBinding>        _activeRows      = new List<RowBinding>();
+        private readonly HashSet<int>            _keptPlanIndices = new HashSet<int>();
+        private readonly List<MeshHeaderBinding> _freeMeshHeaders = new List<MeshHeaderBinding>();
+        private readonly List<GroupBinding>      _freeGroups      = new List<GroupBinding>();
+        private readonly List<RowBinding>        _freeRows        = new List<RowBinding>();
+        private int  _lastFirstVisible = -1;
+        private int  _lastVisibleCount = -1;
+
+        private int  _planSignature     = 0;
+        private bool _structureDirty    = true;
+        private bool _anyDragging       = false;
+        private int  _lastItemsGen      = -1;
+        private int  _lastVisVersion    = -1;
+        private bool _lastSymmetryMode  = false;
+        private bool _lastTrackFilter   = false;
+        private int  _lastTrackRevision = -1;
+        private int  _lastCountItemsGen = -1;
+        private int  _lastCountVisVer   = -1;
+        private bool _lastCountTrackOn  = false;
+        private int  _lastCountTrackRev = -1;
+        private int  _lastCountPlanLen  = -1;
 
         // ─── Bind ─────────────────────────────────────────────────────────────
 
@@ -97,6 +119,12 @@ namespace DenEmo.UI
 
             if (_rowsScroll == null || _emptyBox == null || _noMatchBox == null)
                 return Root; // UXML ロード失敗時は空のまま返す
+
+            _virtualHost = new VisualElement();
+            _virtualHost.AddToClassList("dennoko-list-virtual-host");
+            _rowsScroll.Add(_virtualHost);
+            _rowsScroll.verticalScroller.valueChanged += _ => UpdateVisibleRows(forceRebind: false);
+            _rowsScroll.RegisterCallback<GeometryChangedEvent>(_ => UpdateVisibleRows(forceRebind: false));
 
             if (_bulkMenu != null) _bulkMenu.clicked += ShowBulkMenu;
             _snapCreate.clicked   += () => OnSnapshotCreate?.Invoke();
@@ -149,6 +177,9 @@ namespace DenEmo.UI
             if (_noMatchClear != null)   _noMatchClear.text   = DenEmoLoc.T("ui.list.clearFilter");
             if (_searchCount != null)    _searchCount.tooltip = DenEmoLoc.T("ui.search.count.tip");
             _emptyStateKey = -1; // 空の状態の文言を次のティックで更新する
+            // 再利用中の行のキーボタンツールチップを次回の SyncDynamicState で新言語へ更新させる
+            for (int i = 0; i < _rowPool.Count; i++)
+                _rowPool[i].Key.text = string.Empty;
             _structureDirty = true; // 行内ツールチップの言語を更新するため再構築する
         }
 
@@ -195,17 +226,40 @@ namespace DenEmo.UI
             // 再表示された最初のティックで確実に再構築される。
             if (Root.panel == null || !IsDisplayedInHierarchy()) return;
 
-            BuildRowPlan(_plan);
-            int sig = ComputePlanSignature(_plan);
+            bool symmetryMode  = _getSymmetryMode != null && _getSymmetryMode();
+            bool trackFilterOn = _animContext != null && _animContext.TrackFilterEnabled;
+            int  trackRevision = _animContext != null ? _animContext.TrackRevision : -1;
 
-            // ドラッグ中の再構築はスライダーのキャプチャを破壊するため保留する
-            if ((sig != _planSignature || _structureDirty) && !_anyDragging)
+            // 左右同期モード時は値変化で L/R ペアの結合・分離が起き得るため常に再評価するが、
+            // 通常モード時は構造・フィルタ・表示状態が変わったときのみ BuildRowPlan を実行する。
+            bool needsPlanCheck = _structureDirty
+                || symmetryMode
+                || _lastItemsGen      != _model.ItemsGeneration
+                || _lastVisVersion    != _model.VisibilityVersion
+                || _lastSymmetryMode  != symmetryMode
+                || _lastTrackFilter   != trackFilterOn
+                || (trackFilterOn && _lastTrackRevision != trackRevision);
+
+            if (needsPlanCheck && !_anyDragging)
             {
-                RebuildRows();
-                _planSignature  = sig;
-                _structureDirty = false;
+                BuildRowPlan(_plan);
+                int sig = ComputePlanSignature(_plan);
+
+                _lastItemsGen      = _model.ItemsGeneration;
+                _lastVisVersion    = _model.VisibilityVersion;
+                _lastSymmetryMode  = symmetryMode;
+                _lastTrackFilter   = trackFilterOn;
+                _lastTrackRevision = trackRevision;
+
+                if (sig != _planSignature || _structureDirty)
+                {
+                    RebuildRows();
+                    _planSignature  = sig;
+                    _structureDirty = false;
+                }
             }
 
+            UpdateVisibleRows(forceRebind: false);
             SyncDynamicState();
             UpdateEmptyStateAndCount();
         }
@@ -238,6 +292,22 @@ namespace DenEmo.UI
             }
 
             if (_searchCount == null) return;
+            bool trackOn  = _animContext != null && _animContext.TrackFilterEnabled;
+            int  trackRev = _animContext != null ? _animContext.TrackRevision : -1;
+            if (_lastCountItemsGen == _model.ItemsGeneration
+                && _lastCountVisVer == _model.VisibilityVersion
+                && _lastCountTrackOn == trackOn
+                && (!trackOn || _lastCountTrackRev == trackRev)
+                && _lastCountPlanLen == _plan.Count)
+            {
+                return;
+            }
+            _lastCountItemsGen = _model.ItemsGeneration;
+            _lastCountVisVer   = _model.VisibilityVersion;
+            _lastCountTrackOn  = trackOn;
+            _lastCountTrackRev = trackRev;
+            _lastCountPlanLen  = _plan.Count;
+
             var trackNames = _animContext?.TrackShapeNames;
             int total = 0, shown = 0;
             foreach (var it in _model.Items)

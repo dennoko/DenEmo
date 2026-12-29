@@ -73,12 +73,16 @@ namespace DenEmo.Models
         /// <summary>Items が作り直されるたびに増える世代番号。参照を保持する側の再取得判定に使う。</summary>
         public int ItemsGeneration { get; private set; }
 
+        /// <summary>可視状態やグループ構成が変わるたびに増えるバージョン番号。UI 側の無駄な行プラン再構築を省く。</summary>
+        public int VisibilityVersion { get; private set; }
+
         /// <summary>現在のエディタモードがアニメーションモードであるかどうか。</summary>
         public bool IsAnimationMode { get; set; }
 
         public void RefreshList(string searchText, bool showOnlyIncluded)
         {
             ItemsGeneration++;
+            VisibilityVersion++;
             Items.Clear();
             GroupSegments.Clear();
 
@@ -121,6 +125,7 @@ namespace DenEmo.Models
 
         public void UpdateVisibility(string[] searchTokens, bool showOnlyIncluded, bool showOnlyNonZero, bool showOnlyFavorites, HashSet<int> vertexMovedShapeIndices, bool symmetryMode)
         {
+            VisibilityVersion++;
             foreach (var item in Items)
             {
                 item.IsVisible = false;
@@ -226,14 +231,20 @@ namespace DenEmo.Models
 
         public void BuildGroups()
         {
+            VisibilityVersion++;
             if (Items.Count == 0)
             {
                 GroupSegments.Clear();
                 return;
             }
 
-            // 1. 各アイテムのグループキーを事前に計算してキャッシュ
-            var itemKeys = new Dictionary<ShapeKeyItem, string>();
+            // 1. 各アイテムのグループキーとメッシュ順序を事前に計算してキャッシュ（Sort 内の IndexOf を回避）
+            var meshOrder = new Dictionary<SkinnedMeshRenderer, int>(ActiveMeshes.Count);
+            for (int i = 0; i < ActiveMeshes.Count; i++)
+                if (ActiveMeshes[i] != null && !meshOrder.ContainsKey(ActiveMeshes[i]))
+                    meshOrder[ActiveMeshes[i]] = i;
+
+            var itemKeys = new Dictionary<ShapeKeyItem, string>(Items.Count);
             foreach (var item in Items)
             {
                 string key = GetGroupKey(item.Name);
@@ -267,8 +278,8 @@ namespace DenEmo.Models
 
                 if (a.OwnerSmr != b.OwnerSmr)
                 {
-                    int idxA = ActiveMeshes.IndexOf(a.OwnerSmr);
-                    int idxB = ActiveMeshes.IndexOf(b.OwnerSmr);
+                    int idxA = a.OwnerSmr != null && meshOrder.TryGetValue(a.OwnerSmr, out int ia) ? ia : int.MaxValue;
+                    int idxB = b.OwnerSmr != null && meshOrder.TryGetValue(b.OwnerSmr, out int ib) ? ib : int.MaxValue;
                     return idxA.CompareTo(idxB);
                 }
 

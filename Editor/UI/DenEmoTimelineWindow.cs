@@ -22,6 +22,7 @@ namespace DenEmo.UI
 
         private TimelineUITKView _view;
         private AnimationModeUI  _boundMode; // _view を構築したときの本体 AnimationModeUI
+        private bool?            _lastEnglishMode;
 
         public static void ShowWindow()
         {
@@ -72,6 +73,7 @@ namespace DenEmo.UI
             }
 
             // 本体が新しく開き直された場合（AnimationModeUI が別インスタンス）はビューを作り直す
+            bool rebuilt = false;
             if (_view == null || !ReferenceEquals(_boundMode, main.SeparateTimelineMode))
             {
                 _host.Clear();
@@ -80,8 +82,13 @@ namespace DenEmo.UI
                 _host.Add(_view.Build(
                     _boundMode, main.SeparateTimelineModel, this,
                     showClipField: false, isSeparateWindow: true, requireZoomModifier: false));
+                rebuilt = true;
             }
-            _view.RefreshLabels();
+            if (rebuilt || _lastEnglishMode != DenEmoLoc.EnglishMode)
+            {
+                _lastEnglishMode = DenEmoLoc.EnglishMode;
+                _view.RefreshLabels();
+            }
             _view.SetActive(true);
         }
 

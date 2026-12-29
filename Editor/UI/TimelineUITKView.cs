@@ -60,9 +60,12 @@ namespace DenEmo.UI
         private int    _blockFlashFrame = -1;
         private double _blockFlashUntil;
 
-        private int _lastRevision = -1;
-        private string _lastViewSig;
-        private bool _active; // このタブが表示中か（Tick の無駄打ち防止）
+        private int    _lastRevision     = -1;
+        private int    _lastCurveVersion = -1;
+        private float  _lastViewStart    = -1f;
+        private float  _lastViewEnd      = -1f;
+        private float  _lastCurrentTime  = -1f;
+        private bool   _active; // このタブが表示中か（Tick の無駄打ち防止）
 
         // ─── Clipboard（1 フレーム分） ───────────────────────────────────────
         private struct KeyClip { public string Shape; public float Value; public InterpolationType Interp; }
@@ -87,7 +90,27 @@ namespace DenEmo.UI
         private Button        _zoomOutBtn, _zoomInBtn, _zoomReset;
         private VisualElement _rulerLane, _scrubLane, _scrollbarLane;
         private ScrollView    _tracksScroll;
+        private VisualElement _trackVirtualContainer;
+        private VisualElement _fillerRow;
+        private VisualElement _fillerLane;
+        private Label         _fillerNoticeLabel;
         private Label         _noTracksLabel;
+
+        // 仮想化トラック行プール（ビューポートに表示中の数十行のみ VisualElement を生成・再利用）
+        private class TrackRowWidget
+        {
+            public VisualElement  Row;
+            public VisualElement  Left;
+            public Label          NameLabel;
+            public Button         AddBtn;
+            public Button         DelBtn;
+            public VisualElement  Lane;
+            public AnimationTrack BoundTrack;
+        }
+        private readonly List<TrackRowWidget> _trackPool = new List<TrackRowWidget>();
+        private int _visibleTrackPoolCount;
+        private int _lastFirstVisibleTrack = -1;
+        private int _lastVisibleTrackCount = -1;
 
         // フレーム移動ハンドル行（トラック下部）
         private VisualElement _actionLane;
@@ -440,11 +463,24 @@ namespace DenEmo.UI
             sbRow.Add(_scrollbarLane);
             area.Add(sbRow);
 
-            // ── トラック ──
+            // ── トラック（仮想化プール: 数千トラックでも可視行数分のみ生成） ──
             _tracksScroll = new ScrollView();
             _tracksScroll.AddToClassList("dennoko-tl-tracks");
             if (_isSeparateWindow)
                 _tracksScroll.AddToClassList("dennoko-tl-tracks--detached");
+
+            _trackVirtualContainer = new VisualElement();
+            _trackVirtualContainer.AddToClassList("dennoko-tl-virtual-host");
+            _tracksScroll.Add(_trackVirtualContainer);
+
+            if (_isSeparateWindow)
+            {
+                _fillerRow = MakeFillerRow();
+                _tracksScroll.Add(_fillerRow);
+            }
+
+            _tracksScroll.verticalScroller.valueChanged += _ => UpdateVisibleTrackRows(forceRebind: false);
+            _tracksScroll.RegisterCallback<GeometryChangedEvent>(_ => UpdateVisibleTrackRows(forceRebind: false));
             area.Add(_tracksScroll);
 
             _noTracksLabel = new Label();
@@ -547,6 +583,14 @@ namespace DenEmo.UI
             _zoomInBtn.tooltip  = DenEmoLoc.T("ui.timeline.zoomIn.tip");
             _zoomOutBtn.tooltip = DenEmoLoc.T("ui.timeline.zoomOut.tip");
             _noTracksLabel.text = DenEmoLoc.T("ui.timeline.noKeys");
+            if (_fillerNoticeLabel != null) _fillerNoticeLabel.text = DenEmoLoc.T("ui.timeline.noKeys");
+            string addKeyTip = DenEmoLoc.T("ui.timeline.addKey.tip");
+            string delTrackTip = DenEmoLoc.T("ui.timeline.deleteTrack.tip");
+            for (int i = 0; i < _trackPool.Count; i++)
+            {
+                _trackPool[i].AddBtn.tooltip = addKeyTip;
+                _trackPool[i].DelBtn.tooltip = delTrackTip;
+            }
             _btnStart.tooltip     = DenEmoLoc.T("ui.timeline.goStart.tip");
             _btnPrevKey.tooltip   = DenEmoLoc.T("ui.timeline.prevKey.tip");
             _btnPrevFrame.tooltip = DenEmoLoc.T("ui.timeline.prevFrame.tip");
@@ -584,11 +628,8 @@ namespace DenEmo.UI
             _dragKeyMoved = false;
             _dragShape    = null;
 
-            _tracksScroll.Clear();
-            _lanes.RemoveAll(l => l != _rulerLane && l != _scrubLane && l != _scrollbarLane);
-            _leftPanels.RemoveAll(lp => lp.ClassListContains("dennoko-tl-track-left"));
-
             var tracks = _mode.ClipModel.Tracks;
+            int count  = tracks.Count;
 
             if (_isSeparateWindow)
             {
@@ -599,51 +640,112 @@ namespace DenEmo.UI
                 _tracksScroll.style.flexShrink = 1f;
                 _tracksScroll.style.flexBasis  = 0f;
                 _tracksScroll.style.minHeight  = 0f;
+                if (_fillerNoticeLabel != null)
+                    _fillerNoticeLabel.style.display = count == 0 ? DisplayStyle.Flex : DisplayStyle.None;
             }
             else
             {
-                _noTracksLabel.style.display = tracks.Count == 0 ? DisplayStyle.Flex : DisplayStyle.None;
-                _tracksScroll.style.display  = tracks.Count == 0 ? DisplayStyle.None : DisplayStyle.Flex;
-                float maxH = Mathf.Min(tracks.Count * (TRACK_ROW_HEIGHT + 1f), MAX_TRACKS_HEIGHT);
+                _noTracksLabel.style.display = count == 0 ? DisplayStyle.Flex : DisplayStyle.None;
+                _tracksScroll.style.display  = count == 0 ? DisplayStyle.None : DisplayStyle.Flex;
+                float maxH = Mathf.Min(count * TRACK_ROW_HEIGHT, MAX_TRACKS_HEIGHT);
                 _tracksScroll.style.maxHeight = maxH;
                 _tracksScroll.style.flexGrow = 0f;
             }
 
-            foreach (var track in tracks)
-                _tracksScroll.Add(MakeTrackRow(track));
-
-            if (_isSeparateWindow)
-            {
-                _tracksScroll.Add(MakeFillerRow(showEmptyNotice: tracks.Count == 0));
-            }
+            _trackVirtualContainer.style.height = count * TRACK_ROW_HEIGHT;
+            _lastFirstVisibleTrack = -1;
+            _lastVisibleTrackCount = -1;
+            UpdateVisibleTrackRows(forceRebind: true);
 
             LayoutActionRow();
-            _lastRevision = _mode.ClipModel.Revision;
+            _lastRevision     = _mode.ClipModel.Revision;
+            _lastCurveVersion = _mode.ClipModel.CurveVersion;
         }
 
-        private VisualElement MakeTrackRow(AnimationTrack track)
+        private void UpdateVisibleTrackRows(bool forceRebind)
         {
-            string shapeName = track.ShapeName;
+            if (_tracksScroll == null || _mode?.ClipModel?.Clip == null) return;
+            // 単一キーのドラッグ中に仮想行が再利用されるとポインタキャプチャが途切れるため保留する
+            if (!forceRebind && _draggingKey && _dragShape != null) return;
+
+            var tracks = _mode.ClipModel.Tracks;
+            int total  = tracks.Count;
+
+            float viewH = _tracksScroll.contentViewport != null ? _tracksScroll.contentViewport.layout.height : 0f;
+            if (float.IsNaN(viewH) || viewH <= 1f)
+                viewH = _isSeparateWindow ? 400f : MAX_TRACKS_HEIGHT;
+
+            float scrollY = _tracksScroll.scrollOffset.y;
+            if (float.IsNaN(scrollY) || scrollY < 0f) scrollY = 0f;
+            float maxScroll = Mathf.Max(0f, total * TRACK_ROW_HEIGHT - viewH);
+            if (scrollY > maxScroll) scrollY = maxScroll;
+
+            int first = total > 0 ? Mathf.Clamp(Mathf.FloorToInt(scrollY / TRACK_ROW_HEIGHT) - 1, 0, total - 1) : 0;
+            int visibleNeeded = total > 0 ? Mathf.Min(total - first, Mathf.CeilToInt(viewH / TRACK_ROW_HEIGHT) + 3) : 0;
+
+            if (!forceRebind && first == _lastFirstVisibleTrack && visibleNeeded == _lastVisibleTrackCount)
+                return;
+
+            _lastFirstVisibleTrack = first;
+            _lastVisibleTrackCount = visibleNeeded;
+            _visibleTrackPoolCount = visibleNeeded;
+
+            while (_trackPool.Count < visibleNeeded)
+                _trackPool.Add(CreatePooledTrackRow());
+
+            for (int i = 0; i < visibleNeeded; i++)
+            {
+                var w     = _trackPool[i];
+                var track = tracks[first + i];
+                w.BoundTrack = track;
+                w.Row.style.display = DisplayStyle.Flex;
+                w.Row.style.top     = (first + i) * TRACK_ROW_HEIGHT;
+                if (w.NameLabel.text != track.ShapeName)
+                {
+                    w.NameLabel.text    = track.ShapeName;
+                    w.NameLabel.tooltip = track.ShapeName;
+                }
+                w.Lane.MarkDirtyRepaint();
+            }
+
+            for (int i = visibleNeeded; i < _trackPool.Count; i++)
+            {
+                var w = _trackPool[i];
+                w.BoundTrack = null;
+                w.Row.style.display = DisplayStyle.None;
+            }
+        }
+
+        private TrackRowWidget CreatePooledTrackRow()
+        {
+            var widget = new TrackRowWidget();
 
             var row = new VisualElement();
             row.AddToClassList("dennoko-tl-strip");
             row.AddToClassList("dennoko-tl-track-row");
+            row.AddToClassList("dennoko-tl-track-row--virtual");
 
             var left = new VisualElement();
             left.AddToClassList("dennoko-tl-left");
             left.AddToClassList("dennoko-tl-track-left");
             left.style.width = _labelWidth;
 
-            var nameLabel = new Label(shapeName);
+            var nameLabel = new Label();
             nameLabel.AddToClassList("dennoko-tl-track-name");
             left.Add(nameLabel);
 
-            var addBtn = new Button(() => AddOrUpdateKey(shapeName)) { text = "◆", tooltip = DenEmoLoc.T("ui.timeline.addKey.tip") };
+            var addBtn = new Button(() =>
+            {
+                if (widget.BoundTrack != null) AddOrUpdateKey(widget.BoundTrack.ShapeName);
+            }) { text = "◆", tooltip = DenEmoLoc.T("ui.timeline.addKey.tip") };
             addBtn.AddToClassList("dennoko-icon-button");
             addBtn.AddToClassList("dennoko-tl-key-btn");
             left.Add(addBtn);
 
-            var delBtn = new Button(() => DeleteTrack(shapeName)) { text = "✕", tooltip = DenEmoLoc.T("ui.timeline.deleteTrack.tip") };
+            var delBtn = new Button(() =>
+            {
+                if (widget.BoundTrack != null) DeleteTrack(widget.BoundTrack.ShapeName);
+            }) { text = "✕", tooltip = DenEmoLoc.T("ui.timeline.deleteTrack.tip") };
             delBtn.AddToClassList("dennoko-icon-button");
             delBtn.AddToClassList("dennoko-tl-del-btn");
             left.Add(delBtn);
@@ -655,15 +757,25 @@ namespace DenEmo.UI
             lane.AddToClassList("dennoko-tl-lane");
             lane.AddToClassList("dennoko-tl-track-lane");
             lane.style.height = TRACK_ROW_HEIGHT;
-            lane.generateVisualContent += ctx => DrawTrackLane(ctx, track);
-            RegisterTrackLane(lane, track);
-            _lanes.Add(lane);
+            lane.generateVisualContent += ctx =>
+            {
+                if (widget.BoundTrack != null) DrawTrackLane(ctx, widget.BoundTrack);
+            };
+            RegisterTrackLane(lane, widget);
             row.Add(lane);
 
-            return row;
+            widget.Row       = row;
+            widget.Left      = left;
+            widget.NameLabel = nameLabel;
+            widget.AddBtn    = addBtn;
+            widget.DelBtn    = delBtn;
+            widget.Lane      = lane;
+
+            _trackVirtualContainer.Add(row);
+            return widget;
         }
 
-        private VisualElement MakeFillerRow(bool showEmptyNotice = false)
+        private VisualElement MakeFillerRow()
         {
             var row = new VisualElement();
             row.AddToClassList("dennoko-tl-strip");
@@ -676,24 +788,21 @@ namespace DenEmo.UI
             row.Add(left);
             _leftPanels.Add(left);
 
-            var lane = new VisualElement();
-            lane.AddToClassList("dennoko-tl-lane");
-            lane.AddToClassList("dennoko-tl-track-lane");
-            lane.AddToClassList("dennoko-tl-filler-lane");
-            lane.generateVisualContent += ctx => DrawFillerLane(ctx);
-            RegisterSeekAndZoom(lane);
-            RegisterContextMenu(lane);
-            _lanes.Add(lane);
+            _fillerLane = new VisualElement();
+            _fillerLane.AddToClassList("dennoko-tl-lane");
+            _fillerLane.AddToClassList("dennoko-tl-track-lane");
+            _fillerLane.AddToClassList("dennoko-tl-filler-lane");
+            _fillerLane.generateVisualContent += ctx => DrawFillerLane(ctx);
+            RegisterSeekAndZoom(_fillerLane);
+            RegisterContextMenu(_fillerLane);
 
-            if (showEmptyNotice)
-            {
-                var lbl = new Label(DenEmoLoc.T("ui.timeline.noKeys"));
-                lbl.AddToClassList("dennoko-hint");
-                lbl.AddToClassList("dennoko-tl-lane-notice");
-                lane.Add(lbl);
-            }
+            _fillerNoticeLabel = new Label(DenEmoLoc.T("ui.timeline.noKeys"));
+            _fillerNoticeLabel.AddToClassList("dennoko-hint");
+            _fillerNoticeLabel.AddToClassList("dennoko-tl-lane-notice");
+            _fillerNoticeLabel.style.display = DisplayStyle.None;
+            _fillerLane.Add(_fillerNoticeLabel);
 
-            row.Add(lane);
+            row.Add(_fillerLane);
             return row;
         }
 
@@ -734,9 +843,10 @@ namespace DenEmo.UI
             b.EnableInClassList("dennoko-button-active", on);
         }
 
-        /// <summary>タブ/ウィンドウの表示切替。非表示時は Tick を止め、表示時に一度再構築する。</summary>
+        /// <summary>タブ/ウィンドウの表示切替。非表示時は Tick を止め、表示開始時に一度だけ再構築する。</summary>
         public void SetActive(bool active)
         {
+            if (_active == active) return;
             _active = active;
             if (active) RefreshStructure();
         }
@@ -761,25 +871,56 @@ namespace DenEmo.UI
             }
             if (_mode.ClipModel.Clip == null) return;
 
-            if (_mode.ClipModel.Revision != _lastRevision)
+            var m = _mode.ClipModel;
+            if (m.Revision != _lastRevision)
             {
                 RebuildTrackRows();
+                MarkAllDirty();
+            }
+            else if (m.CurveVersion != _lastCurveVersion)
+            {
+                _lastCurveVersion = m.CurveVersion;
+                MarkTimeDirty();
+                LayoutActionRow();
             }
 
             RefreshValues();
+            UpdateVisibleTrackRows(forceRebind: false);
 
-            string sig = _viewStart.ToString("F4") + "|" + _viewEnd.ToString("F4") + "|" + _mode.ClipModel.CurrentTime.ToString("F4");
-            bool blockFlash = _blockFlashFrame >= 0 && EditorApplication.timeSinceStartup < _blockFlashUntil;
-            if (sig != _lastViewSig || blockFlash || _draggingKey || _mode.Playback.IsPlaying)
+            bool viewChanged = !Mathf.Approximately(_viewStart, _lastViewStart)
+                            || !Mathf.Approximately(_viewEnd, _lastViewEnd);
+            bool timeChanged = !Mathf.Approximately(m.CurrentTime, _lastCurrentTime);
+            bool blockFlash  = _blockFlashFrame >= 0 && EditorApplication.timeSinceStartup < _blockFlashUntil;
+
+            if (viewChanged)
             {
-                _lastViewSig = sig;
+                _lastViewStart   = _viewStart;
+                _lastViewEnd     = _viewEnd;
+                _lastCurrentTime = m.CurrentTime;
                 MarkAllDirty();
             }
+            else if (timeChanged || blockFlash || _draggingKey || _mode.Playback.IsPlaying)
+            {
+                _lastCurrentTime = m.CurrentTime;
+                MarkTimeDirty();
+            }
+        }
+
+        /// <summary>現在時刻・ブロックフラッシュのみ変わった際の軽量再描画（可視トラックレーン＋スクラバーのみ）。</summary>
+        private void MarkTimeDirty()
+        {
+            _scrubLane?.MarkDirtyRepaint();
+            _fillerLane?.MarkDirtyRepaint();
+            for (int i = 0; i < _visibleTrackPoolCount && i < _trackPool.Count; i++)
+                _trackPool[i].Lane.MarkDirtyRepaint();
         }
 
         private void MarkAllDirty()
         {
             foreach (var lane in _lanes) lane.MarkDirtyRepaint();
+            _fillerLane?.MarkDirtyRepaint();
+            for (int i = 0; i < _visibleTrackPoolCount && i < _trackPool.Count; i++)
+                _trackPool[i].Lane.MarkDirtyRepaint();
             LayoutRulerLabels();
             LayoutActionRow();
         }
@@ -1177,10 +1318,12 @@ namespace DenEmo.UI
 
         // ─── Pointer: keyframe drag / context ─────────────────────────────────
 
-        private void RegisterTrackLane(VisualElement lane, AnimationTrack track)
+        private void RegisterTrackLane(VisualElement lane, TrackRowWidget widget)
         {
             lane.RegisterCallback<PointerDownEvent>(evt =>
             {
+                var track = widget.BoundTrack;
+                if (track == null) return;
                 float w = lane.contentRect.width;
                 var m = _mode.ClipModel;
                 int hit = HitKey(track, evt.localPosition.x, w);
@@ -1205,12 +1348,14 @@ namespace DenEmo.UI
                 m.CurrentTime = kt;
                 _mode.Preview.SampleAt(kt);
                 RefreshValues();
-                MarkAllDirty();
+                MarkTimeDirty();
                 _window.Repaint();
                 evt.StopPropagation();
             });
             lane.RegisterCallback<PointerMoveEvent>(evt =>
             {
+                var track = widget.BoundTrack;
+                if (track == null) return;
                 if (!_draggingKey || _dragShape != track.ShapeName) { UpdateHoverTip(lane, track, evt.localPosition.x); return; }
                 if ((evt.pressedButtons & 1) == 0)
                 {
@@ -1238,7 +1383,8 @@ namespace DenEmo.UI
             });
             lane.RegisterCallback<PointerCaptureOutEvent>(_ =>
             {
-                if (!_draggingKey || _dragShape != track.ShapeName) return;
+                var track = widget.BoundTrack;
+                if (!_draggingKey || track == null || _dragShape != track.ShapeName) return;
                 _draggingKey = false;
                 _dragKeyMoved = false;
                 _dragShape = null;
@@ -1289,7 +1435,8 @@ namespace DenEmo.UI
                 _blockFlashUntil = EditorApplication.timeSinceStartup + 0.4;
             }
             RefreshValues();
-            MarkAllDirty();
+            MarkTimeDirty();
+            LayoutActionRow();
         }
 
         private int HitKey(AnimationTrack track, float x, float laneW)
@@ -1320,9 +1467,10 @@ namespace DenEmo.UI
             _mode.Playback.Stop();
             m.CurrentTime = Mathf.Clamp(time, 0f, m.ClipLength);
             _mode.Preview.SampleAt(m.CurrentTime);
-            EnsureScrubberVisible();
+            bool viewShifted = EnsureScrubberVisible();
             RefreshValues();
-            MarkAllDirty();
+            if (viewShifted) MarkAllDirty();
+            else             MarkTimeDirty();
             _window.Repaint();
         }
 
@@ -1346,22 +1494,26 @@ namespace DenEmo.UI
 
         private void TogglePlay()
         {
+            if (!_mode.Playback.IsPlaying)
+                _mode.NotifyBeforeSeek();
             _mode.Playback.Toggle();
             RefreshValues();
             _window.Repaint();
         }
 
-        private void EnsureScrubberVisible()
+        private bool EnsureScrubberVisible()
         {
             var m = _mode.ClipModel;
-            if (m.ClipLength <= 0f) return;
+            if (m.ClipLength <= 0f) return false;
             float norm = m.CurrentTime / m.ClipLength;
             if (norm < _viewStart || norm > _viewEnd)
             {
                 float half = ViewRange * 0.5f;
                 _viewStart = Mathf.Clamp01(norm - half);
                 _viewEnd = Mathf.Clamp01(_viewStart + ViewRange);
+                return true;
             }
+            return false;
         }
 
         private void AddOrUpdateKey(string shapeName)

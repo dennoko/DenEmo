@@ -7,12 +7,20 @@ namespace DenEmo.UI
 {
     public partial class ShapeKeyListUI
     {
-        // ─── バインディング ───────────────────────────────────────────────────
+        // ─── バインディング（仮想化プールで再利用する） ────────────────────────
+
+        private class MeshHeaderBinding
+        {
+            public Label Label;
+            public int   BoundPlanIndex = -1;
+        }
 
         private class RowBinding
         {
-            public ShapeKeyItem Left;
-            public ShapeKeyItem Right; // Merged 行のみ非 null
+            public VisualElement Root;
+            public VisualElement Indent;
+            public ShapeKeyItem  Left;
+            public ShapeKeyItem  Right; // Merged 行のみ非 null
             public Slider Slider;
             public Toggle Include;
             public Button Fav, Zero, Key;
@@ -21,66 +29,269 @@ namespace DenEmo.UI
             public bool   DragUndoDone;
             public float  DragStartLeft;
             public float  DragStartRight;
+            public int    BoundPlanIndex = -1;
         }
 
         private class GroupBinding
         {
+            public VisualElement Root;
             public int    Start, End;
             public string CollapseKey;
             public Button Fold;
+            public Label  Label;
             public Label  Count;
             public Toggle Toggle;
+            public int    BoundPlanIndex = -1;
         }
 
-        // ─── 再構築 ───────────────────────────────────────────────────────────
+        // ─── 仮想化レイアウト更新 ─────────────────────────────────────────────
 
         private void RebuildRows()
         {
-            _rowBindings.Clear();
-            _groupBindings.Clear();
+            if (_virtualHost == null) return;
             _anyDragging = false;
-            _rowsScroll.Clear();
-            // 空の状態（対象なし / 0 件）の出し分けは UpdateEmptyStateAndCount が毎ティック行う
-
-            if (_rowTemplate == null) return;
-
-            foreach (var e in _plan)
+            for (int i = 0; i < _rowPool.Count; i++)
             {
+                // 入力中の行がある場合は元のシェイプへ確定させてからフォーカスを外す
+                BlurIfFocused(_rowPool[i].Root);
+                _rowPool[i].Dragging       = false;
+                _rowPool[i].Left           = null;
+                _rowPool[i].Right          = null;
+                _rowPool[i].BoundPlanIndex = -1;
+            }
+            for (int i = 0; i < _groupPool.Count; i++)
+            {
+                BlurIfFocused(_groupPool[i].Root);
+                _groupPool[i].CollapseKey    = null;
+                _groupPool[i].BoundPlanIndex = -1;
+            }
+            for (int i = 0; i < _meshHeaderPool.Count; i++)
+                _meshHeaderPool[i].BoundPlanIndex = -1;
+
+            _virtualHost.style.height = _plan.Count * VIRTUAL_ROW_HEIGHT;
+            _lastFirstVisible = -1;
+            _lastVisibleCount = -1;
+            UpdateVisibleRows(forceRebind: true);
+        }
+
+        /// <summary>
+        /// ビューポートに表示中の行だけを維持・再利用して配置する。
+        /// 画面内に残っている行は同じ VisualElement を保ち（スクロール中に数値入力欄のフォーカスが
+        /// 別シェイプへ移らない）、画面外へ出た行だけは再割り当て前に入力を確定してフォーカスを外す。
+        /// </summary>
+        private void UpdateVisibleRows(bool forceRebind)
+        {
+            if (_virtualHost == null || _rowsScroll == null) return;
+            // スライダードラッグ中はキャプチャ中の要素を再利用しない
+            if (!forceRebind && _anyDragging) return;
+
+            int total = _plan.Count;
+            float viewH = _rowsScroll.contentViewport != null ? _rowsScroll.contentViewport.layout.height : 0f;
+            if (float.IsNaN(viewH) || viewH <= 1f) viewH = 450f;
+
+            float scrollY = _rowsScroll.scrollOffset.y;
+            if (float.IsNaN(scrollY) || scrollY < 0f) scrollY = 0f;
+            float maxScroll = Mathf.Max(0f, total * VIRTUAL_ROW_HEIGHT - viewH);
+            if (scrollY > maxScroll) scrollY = maxScroll;
+
+            int first = total > 0 ? Mathf.Clamp(Mathf.FloorToInt(scrollY / VIRTUAL_ROW_HEIGHT) - 2, 0, total - 1) : 0;
+            int visibleCount = total > 0 ? Mathf.Min(total - first, Mathf.CeilToInt(viewH / VIRTUAL_ROW_HEIGHT) + 5) : 0;
+
+            if (!forceRebind && first == _lastFirstVisible && visibleCount == _lastVisibleCount)
+                return;
+
+            _lastFirstVisible = first;
+            _lastVisibleCount = visibleCount;
+
+            int last = first + visibleCount;
+            _keptPlanIndices.Clear();
+            _freeMeshHeaders.Clear();
+            _freeGroups.Clear();
+            _freeRows.Clear();
+            _activeGroups.Clear();
+            _activeRows.Clear();
+
+            // Pass 1: 引き続き表示範囲内にあり項目も一致する行はそのまま維持し、範囲外は解放する
+            for (int i = 0; i < _meshHeaderPool.Count; i++)
+            {
+                var mh  = _meshHeaderPool[i];
+                int idx = mh.BoundPlanIndex;
+                if (!forceRebind && idx >= first && idx < last
+                    && _plan[idx].Kind == RowKind.MeshHeader
+                    && _plan[idx].Text == mh.Label.text)
+                {
+                    _keptPlanIndices.Add(idx);
+                    mh.Label.style.top = idx * VIRTUAL_ROW_HEIGHT;
+                }
+                else
+                {
+                    mh.BoundPlanIndex      = -1;
+                    mh.Label.style.display = DisplayStyle.None;
+                    _freeMeshHeaders.Add(mh);
+                }
+            }
+
+            for (int i = 0; i < _groupPool.Count; i++)
+            {
+                var g   = _groupPool[i];
+                int idx = g.BoundPlanIndex;
+                if (!forceRebind && idx >= first && idx < last
+                    && _plan[idx].Kind == RowKind.GroupHeader
+                    && _plan[idx].CollapseKey == g.CollapseKey)
+                {
+                    var e = _plan[idx];
+                    g.Start          = e.SegStart;
+                    g.End            = e.SegEnd;
+                    g.Root.style.top = idx * VIRTUAL_ROW_HEIGHT;
+                    _keptPlanIndices.Add(idx);
+                    _activeGroups.Add(g);
+                }
+                else
+                {
+                    BlurIfFocused(g.Root);
+                    g.BoundPlanIndex      = -1;
+                    g.CollapseKey         = null;
+                    g.Root.style.display  = DisplayStyle.None;
+                    _freeGroups.Add(g);
+                }
+            }
+
+            for (int i = 0; i < _rowPool.Count; i++)
+            {
+                var b   = _rowPool[i];
+                int idx = b.BoundPlanIndex;
+                bool keep = false;
+                if (!forceRebind && idx >= first && idx < last)
+                {
+                    var e = _plan[idx];
+                    keep = (e.Kind == RowKind.Single && ReferenceEquals(b.Left, e.Item) && b.Right == null)
+                        || (e.Kind == RowKind.Merged && ReferenceEquals(b.Left, e.Item) && ReferenceEquals(b.Right, e.Right));
+                }
+
+                if (keep)
+                {
+                    b.Root.style.top = idx * VIRTUAL_ROW_HEIGHT;
+                    _keptPlanIndices.Add(idx);
+                    _activeRows.Add(b);
+                }
+                else
+                {
+                    // 再割り当て前に、フォーカス中の入力を元のシェイプへ確定させてから解除する
+                    BlurIfFocused(b.Root);
+                    b.BoundPlanIndex     = -1;
+                    b.Left               = null;
+                    b.Right              = null;
+                    b.Root.style.display = DisplayStyle.None;
+                    _freeRows.Add(b);
+                }
+            }
+
+            // Pass 2: 新たに表示範囲へ入った行に空きプール（不足分は新規生成）を割り当てる
+            for (int planIndex = first; planIndex < last; planIndex++)
+            {
+                if (_keptPlanIndices.Contains(planIndex)) continue;
+
+                var e     = _plan[planIndex];
+                float top = planIndex * VIRTUAL_ROW_HEIGHT;
+
                 switch (e.Kind)
                 {
                     case RowKind.MeshHeader:
-                        _rowsScroll.Add(MakeMeshHeader(e.Text));
+                        BindMeshHeader(AcquireMeshHeader(), e.Text, planIndex, top);
                         break;
                     case RowKind.GroupHeader:
-                        _rowsScroll.Add(MakeGroupHeader(e));
+                    {
+                        var g = AcquireGroupHeader();
+                        BindGroupHeader(g, e, planIndex, top);
+                        _activeGroups.Add(g);
                         break;
+                    }
                     case RowKind.Single:
-                        _rowsScroll.Add(MakeRow(e.Item, null, e.Item.Name, e.Indent));
+                    {
+                        var b = AcquireShapeRow();
+                        BindShapeRow(b, e.Item, null, e.Item.Name, e.Indent, planIndex, top);
+                        _activeRows.Add(b);
                         break;
+                    }
                     case RowKind.Merged:
-                        _rowsScroll.Add(MakeRow(e.Item, e.Right, e.Text + "_LR", e.Indent));
+                    {
+                        var b = AcquireShapeRow();
+                        BindShapeRow(b, e.Item, e.Right, e.Text + "_LR", e.Indent, planIndex, top);
+                        _activeRows.Add(b);
                         break;
+                    }
+                }
+            }
+
+            // スクロール直後に新規バインドされた行の動的状態（アイコン・件数・値等）を即座に同期する
+            if (!forceRebind) SyncDynamicState();
+        }
+
+        /// <summary>target 配下にキーボードフォーカスがある場合、Blur して入力確定とフォーカス解除を行う。</summary>
+        private static void BlurIfFocused(VisualElement target)
+        {
+            if (target == null) return;
+            var focused = target.panel?.focusController?.focusedElement as VisualElement;
+            if (focused == null) return;
+            for (var e = focused; e != null; e = e.parent)
+            {
+                if (e == target)
+                {
+                    focused.Blur();
+                    return;
                 }
             }
         }
 
-        private VisualElement MakeMeshHeader(string meshName)
+        // ─── プール取得・生成・バインド ───────────────────────────────────────
+
+        private MeshHeaderBinding AcquireMeshHeader()
         {
-            var label = new Label(meshName);
+            int n = _freeMeshHeaders.Count;
+            if (n > 0)
+            {
+                var reused = _freeMeshHeaders[n - 1];
+                _freeMeshHeaders.RemoveAt(n - 1);
+                return reused;
+            }
+
+            var label = new Label();
             label.AddToClassList("dennoko-section-title");
             label.AddToClassList("dennoko-list-mesh-header");
-            return label;
+            label.AddToClassList("dennoko-list-virtual-row");
+            _virtualHost.Add(label);
+
+            var mh = new MeshHeaderBinding { Label = label };
+            _meshHeaderPool.Add(mh);
+            return mh;
         }
 
-        private VisualElement MakeGroupHeader(RowEntry entry)
+        private static void BindMeshHeader(MeshHeaderBinding mh, string text, int planIndex, float top)
         {
+            mh.BoundPlanIndex = planIndex;
+            if (mh.Label.text != text) mh.Label.text = text;
+            mh.Label.style.top     = top;
+            mh.Label.style.display = DisplayStyle.Flex;
+        }
+
+        private GroupBinding AcquireGroupHeader()
+        {
+            int n = _freeGroups.Count;
+            if (n > 0)
+            {
+                var reused = _freeGroups[n - 1];
+                _freeGroups.RemoveAt(n - 1);
+                return reused;
+            }
+
             var header = new VisualElement();
             header.AddToClassList("dennoko-list-group-header");
+            header.AddToClassList("dennoko-list-virtual-row");
 
             var fold = new Button();
             fold.AddToClassList("dennoko-icon-button");
             fold.AddToClassList("dennoko-group-fold");
-            var label = new Label(entry.Text);
+            var label = new Label();
             label.AddToClassList("dennoko-group-label");
             var count = new Label();
             count.AddToClassList("dennoko-group-count");
@@ -94,13 +305,16 @@ namespace DenEmo.UI
 
             var gb = new GroupBinding
             {
-                Start = entry.SegStart, End = entry.SegEnd,
-                CollapseKey = entry.CollapseKey,
-                Fold = fold, Count = count, Toggle = toggle,
+                Root   = header,
+                Fold   = fold,
+                Label  = label,
+                Count  = count,
+                Toggle = toggle,
             };
 
             fold.clicked += () =>
             {
+                if (string.IsNullOrEmpty(gb.CollapseKey)) return;
                 if (!_collapsedGroups.Remove(gb.CollapseKey))
                     _collapsedGroups.Add(gb.CollapseKey);
                 _structureDirty = true;
@@ -109,7 +323,7 @@ namespace DenEmo.UI
 
             toggle.RegisterValueChangedCallback(evt =>
             {
-                if (gb.End > _model.Items.Count) return;
+                if (_model == null || gb.End > _model.Items.Count || string.IsNullOrEmpty(gb.CollapseKey)) return;
                 for (int i = gb.Start; i < gb.End; i++)
                 {
                     var item = _model.Items[i];
@@ -119,21 +333,40 @@ namespace DenEmo.UI
                 SyncDynamicState();
             });
 
-            _groupBindings.Add(gb);
-            return header;
+            _virtualHost.Add(header);
+            _groupPool.Add(gb);
+            return gb;
         }
 
-        // ─── 行生成 ───────────────────────────────────────────────────────────
-
-        private VisualElement MakeRow(ShapeKeyItem left, ShapeKeyItem right, string displayName, bool indent)
+        private static void BindGroupHeader(GroupBinding gb, RowEntry entry, int planIndex, float top)
         {
-            var container = _rowTemplate.CloneTree();
-            var row = container.Q<VisualElement>("shape-row");
+            gb.BoundPlanIndex = planIndex;
+            gb.Start          = entry.SegStart;
+            gb.End            = entry.SegEnd;
+            gb.CollapseKey    = entry.CollapseKey;
+            if (gb.Label.text != entry.Text) gb.Label.text = entry.Text;
+            gb.Root.style.top     = top;
+            gb.Root.style.display = DisplayStyle.Flex;
+        }
+
+        private RowBinding AcquireShapeRow()
+        {
+            int n = _freeRows.Count;
+            if (n > 0)
+            {
+                var reused = _freeRows[n - 1];
+                _freeRows.RemoveAt(n - 1);
+                return reused;
+            }
+
+            var container = _rowTemplate != null ? (VisualElement)_rowTemplate.CloneTree() : new VisualElement();
+            container.AddToClassList("dennoko-list-virtual-row");
+            var row = container.Q<VisualElement>("shape-row") ?? container;
 
             var b = new RowBinding
             {
-                Left    = left,
-                Right   = right,
+                Root    = container,
+                Indent  = row.Q<VisualElement>("row-indent"),
                 Fav     = row.Q<Button>("row-fav"),
                 Include = row.Q<Toggle>("row-include"),
                 Name    = row.Q<Label>("row-name"),
@@ -142,14 +375,9 @@ namespace DenEmo.UI
                 Key     = row.Q<Button>("row-key"),
             };
 
-            row.Q<VisualElement>("row-indent").style.display = indent ? DisplayStyle.Flex : DisplayStyle.None;
-
-            b.Name.text    = displayName;
-            b.Name.tooltip = displayName;
-
-            b.Fav.tooltip = DenEmoLoc.T(left.IsFavorite ? "ui.fav.remove" : "ui.fav.add");
             b.Fav.clicked += () =>
             {
+                if (b.Left == null) return;
                 b.Left.IsFavorite = !b.Left.IsFavorite;
                 OnFavoriteChanged?.Invoke(b.Left.Name, b.Left.IsFavorite);
                 b.Fav.tooltip = DenEmoLoc.T(b.Left.IsFavorite ? "ui.fav.remove" : "ui.fav.add");
@@ -158,29 +386,58 @@ namespace DenEmo.UI
 
             b.Include.RegisterValueChangedCallback(evt =>
             {
+                if (b.Left == null) return;
                 b.Left.IsIncluded = evt.newValue;
                 if (b.Right != null) b.Right.IsIncluded = evt.newValue;
                 OnIncludeFlagsChanged?.Invoke();
                 SyncDynamicState();
             });
 
-            b.Zero.tooltip = DenEmoLoc.T(right != null ? "ui.row.zeroLR.tip" : "ui.row.zero.tip");
-            b.Zero.clicked += () => OnZeroClicked(b);
+            b.Zero.clicked += () => { if (b.Left != null) OnZeroClicked(b); };
 
             b.Slider.showInputField = true;
-            b.Slider.SetValueWithoutNotify(left.Value);
-            b.Slider.RegisterValueChangedCallback(evt => OnRowSliderChanged(b, evt.newValue));
+            b.Slider.RegisterValueChangedCallback(evt => { if (b.Left != null) OnRowSliderChanged(b, evt.newValue); });
 
             // ドラッグジェスチャの検出（Undo を 1 回に抑え、SMR 反映をスロットルする）
             var dragArea = b.Slider.Q(className: "unity-base-slider__drag-container") ?? (VisualElement)b.Slider;
-            dragArea.RegisterCallback<PointerDownEvent>(_ => BeginRowDrag(b), TrickleDown.TrickleDown);
+            dragArea.RegisterCallback<PointerDownEvent>(_ => { if (b.Left != null) BeginRowDrag(b); }, TrickleDown.TrickleDown);
             b.Slider.RegisterCallback<PointerUpEvent>(_ => EndRowDrag(b), TrickleDown.TrickleDown);
             b.Slider.RegisterCallback<PointerCaptureOutEvent>(_ => EndRowDrag(b), TrickleDown.TrickleDown);
 
-            b.Key.clicked += () => OnKeyframeClicked(b);
+            b.Key.clicked += () => { if (b.Left != null) OnKeyframeClicked(b); };
 
-            _rowBindings.Add(b);
-            return container;
+            _virtualHost.Add(container);
+            _rowPool.Add(b);
+            return b;
+        }
+
+        private static void BindShapeRow(RowBinding b, ShapeKeyItem left, ShapeKeyItem right, string displayName, bool indent, int planIndex, float top)
+        {
+            bool changedItem = !ReferenceEquals(b.Left, left) || !ReferenceEquals(b.Right, right);
+            b.BoundPlanIndex = planIndex;
+            b.Left           = left;
+            b.Right          = right;
+
+            if (b.Indent != null)
+                b.Indent.style.display = indent ? DisplayStyle.Flex : DisplayStyle.None;
+
+            if (b.Name.text != displayName)
+            {
+                b.Name.text    = displayName;
+                b.Name.tooltip = displayName;
+            }
+
+            if (changedItem)
+            {
+                b.Fav.tooltip  = DenEmoLoc.T(left.IsFavorite ? "ui.fav.remove" : "ui.fav.add");
+                b.Zero.tooltip = DenEmoLoc.T(right != null ? "ui.row.zeroLR.tip" : "ui.row.zero.tip");
+                // キーボタンのツールチップを次回の SyncDynamicState で確実に更新させる
+                b.Key.text     = string.Empty;
+                b.Slider.SetValueWithoutNotify(left.Value);
+            }
+
+            b.Root.style.top     = top;
+            b.Root.style.display = DisplayStyle.Flex;
         }
 
         // ─── 行操作ハンドラ ───────────────────────────────────────────────────
@@ -237,8 +494,15 @@ namespace DenEmo.UI
             b.Dragging = false;
 
             _anyDragging = false;
-            foreach (var rb in _rowBindings)
-                if (rb.Dragging) { _anyDragging = true; break; }
+            for (int i = 0; i < _activeRows.Count; i++)
+                if (_activeRows[i].Dragging) { _anyDragging = true; break; }
+
+            if (b.Left == null)
+            {
+                b.DragUndoDone = false;
+                _animContext?.OnSliderDragStateChanged?.Invoke(false);
+                return;
+            }
 
             if (_animContext != null)
             {
@@ -366,15 +630,18 @@ namespace DenEmo.UI
             SyncDynamicState();
         }
 
-        // ─── 動的状態の同期 ───────────────────────────────────────────────────
+        // ─── 動的状態の同期（可視行のみ） ─────────────────────────────────────
 
         private void SyncDynamicState()
         {
             var ctx = _animContext;
             bool showKey = ctx != null;
 
-            foreach (var b in _rowBindings)
+            for (int i = 0; i < _activeRows.Count; i++)
             {
+                var b = _activeRows[i];
+                if (b.Left == null) continue;
+
                 if (!b.Dragging)
                 {
                     float v = b.Left.Value;
@@ -406,8 +673,9 @@ namespace DenEmo.UI
             }
 
             var trackNames = ctx?.TrackShapeNames;
-            foreach (var g in _groupBindings)
+            for (int gi = 0; gi < _activeGroups.Count; gi++)
             {
+                var g = _activeGroups[gi];
                 if (g.End > _model.Items.Count) continue;
 
                 int enabled = 0, visible = 0;

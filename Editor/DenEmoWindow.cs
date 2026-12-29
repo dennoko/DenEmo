@@ -632,13 +632,19 @@ namespace DenEmo
             _fxSetupUI.PollUI(_currentMode == EditorMode.FxSetup, HasUsableTarget());
         }
 
-        /// <summary>ブレンドシェイプを持つ対象メッシュが指定されているか（対象メッシュカードと同条件）。</summary>
+        /// <summary>ブレンドシェイプを持つ対象メッシュが指定されているか（対象メッシュカードと同条件・無アロケーション）。</summary>
         private bool HasUsableTarget()
         {
-            if (_model.TargetSkinnedMesh == null) return false;
-            foreach (var smr in GetAllTargetMeshes())
+            var main = _model.TargetSkinnedMesh;
+            if (main == null) return false;
+            if (main.sharedMesh != null && main.sharedMesh.blendShapeCount > 0)
+                return true;
+            for (int i = 0; i < _additionalTargets.Count; i++)
+            {
+                var smr = _additionalTargets[i];
                 if (smr != null && smr.sharedMesh != null && smr.sharedMesh.blendShapeCount > 0)
                     return true;
+            }
             return false;
         }
 

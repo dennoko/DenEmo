@@ -306,6 +306,8 @@ namespace DenEmo
                 item.Value = val;
                 if (smr != null) smr.SetBlendShapeWeight(item.Index, val);
             }
+            // Animation プレビューのキャッシュと SMR 実値がずれるため、次回サンプルで全トラックを再同期させる
+            _animModeUI.Preview.ForceNextFullSample();
             SaveBlendValuesPrefs();
         }
 

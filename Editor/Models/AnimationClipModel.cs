@@ -19,6 +19,8 @@ namespace DenEmo.Models
         public AnimationCurve     Curve;
         public AnimationCurve     PreviewCurve;
         public float[]            KeyTimes;   // 昇順
+        public bool               IsConstant;
+        public float              ConstantValue;
     }
 
     /// <summary>
@@ -97,16 +99,26 @@ namespace DenEmo.Models
 
         private int _revision;
         private int _cachedRevision = -1;
+        private int _curveVersion;
+        private int _totalKeyCount;
 
         private readonly List<AnimationTrack>               _tracks      = new List<AnimationTrack>();
         private readonly Dictionary<string, AnimationTrack> _trackByName = new Dictionary<string, AnimationTrack>();
         private float[] _allKeyTimes = Array.Empty<float>();
         private bool    _allKeyTimesDirty;
 
-        public int Revision => _revision;
+        public int Revision     => _revision;
+        /// <summary>カーブ内容の変更（単一トラック高速更新を含む）ごとに増加するバージョン。</summary>
+        public int CurveVersion => _curveVersion;
+        /// <summary>全トラックのキーフレーム総数（キャッシュ済み・O(1)）。</summary>
+        public int TotalKeyCount { get { EnsureCache(); return _totalKeyCount; } }
 
         /// <summary>クリップ・長さ・SMR パス等が変わった後に呼ぶ。キャッシュは次回アクセス時に再構築される。</summary>
-        public void MarkDirty() => _revision++;
+        public void MarkDirty()
+        {
+            _revision++;
+            _curveVersion++;
+        }
 
         /// <summary>
         /// 既存トラック 1 本のカーブ変更をキャッシュへ直接反映する（全トラック再構築を避ける高速パス）。
@@ -125,6 +137,7 @@ namespace DenEmo.Models
 
             ApplyTrackCurve(track, curve);
             _allKeyTimesDirty = true;
+            _curveVersion++;
         }
 
         /// <summary>
@@ -144,11 +157,14 @@ namespace DenEmo.Models
                 ApplyTrackCurve(track, curve);
             }
             _allKeyTimesDirty = true;
+            _curveVersion++;
             return true;
         }
 
         private void ApplyTrackCurve(AnimationTrack track, AnimationCurve curve)
         {
+            int prevLen = track.KeyTimes != null ? track.KeyTimes.Length : 0;
+
             track.Curve        = curve;
             track.PreviewCurve = _smoothLoop ? BuildLoopCurve(curve) : curve;
 
@@ -156,6 +172,34 @@ namespace DenEmo.Models
             var times = new float[keys.Length];
             for (int i = 0; i < keys.Length; i++) times[i] = keys[i].time;
             track.KeyTimes = times;
+            track.IsConstant = IsConstantCurve(track.PreviewCurve, out track.ConstantValue);
+
+            _totalKeyCount += keys.Length - prevLen;
+        }
+
+        /// <summary>
+        /// カーブが全時刻で一定値かを判定する。Write Defaults OFF で大量に配置される
+        /// 固定 0 キー等のトラックを再生サンプリング時にスキップするために使う。
+        /// </summary>
+        private static bool IsConstantCurve(AnimationCurve curve, out float value)
+        {
+            if (curve == null || curve.length == 0) { value = 0f; return true; }
+            int len = curve.length;
+            if (len == 1)
+            {
+                value = curve[0].value;
+                return true;
+            }
+            var keys = curve.keys;
+            value = keys[0].value;
+            for (int i = 0; i < len; i++)
+            {
+                var k = keys[i];
+                if (!Mathf.Approximately(k.value, value)) return false;
+                if (i > 0 && !Mathf.Approximately(k.inTangent, 0f) && !float.IsInfinity(k.inTangent)) return false;
+                if (i < len - 1 && !Mathf.Approximately(k.outTangent, 0f) && !float.IsInfinity(k.outTangent)) return false;
+            }
+            return true;
         }
 
         private void RebuildAllKeyTimes()
@@ -200,6 +244,7 @@ namespace DenEmo.Models
             _tracks.Clear();
             _trackByName.Clear();
             _allKeyTimesDirty = false;
+            _totalKeyCount = 0;
 
             if (Clip == null)
             {
@@ -225,16 +270,22 @@ namespace DenEmo.Models
                     timeSet.Add(keys[i].time);
                 }
 
+                var previewCurve = _smoothLoop ? BuildLoopCurve(curve) : curve;
+                bool isConst = IsConstantCurve(previewCurve, out float constVal);
+
                 var track = new AnimationTrack
                 {
-                    ShapeName    = binding.propertyName.Substring("blendShape.".Length),
-                    Binding      = binding,
-                    Curve        = curve,
-                    PreviewCurve = _smoothLoop ? BuildLoopCurve(curve) : curve,
-                    KeyTimes     = times,
+                    ShapeName     = binding.propertyName.Substring("blendShape.".Length),
+                    Binding       = binding,
+                    Curve         = curve,
+                    PreviewCurve  = previewCurve,
+                    KeyTimes      = times,
+                    IsConstant    = isConst,
+                    ConstantValue = constVal,
                 };
                 _tracks.Add(track);
                 _trackByName[track.ShapeName] = track;
+                _totalKeyCount += keys.Length;
             }
 
             _allKeyTimes = new float[timeSet.Count];
@@ -367,11 +418,13 @@ namespace DenEmo.Models
 
         private static int FindTimeIndex(float[] sortedTimes, float time, float tol)
         {
-            for (int i = 0; i < sortedTimes.Length; i++)
-            {
-                if (Mathf.Abs(sortedTimes[i] - time) <= tol) return i;
-                if (sortedTimes[i] > time + tol) return -1;
-            }
+            int n = sortedTimes.Length;
+            if (n == 0) return -1;
+            int idx = Array.BinarySearch(sortedTimes, time);
+            if (idx >= 0) return idx;
+            int ins = ~idx;
+            if (ins < n && Mathf.Abs(sortedTimes[ins] - time) <= tol) return ins;
+            if (ins > 0 && Mathf.Abs(sortedTimes[ins - 1] - time) <= tol) return ins - 1;
             return -1;
         }
     }

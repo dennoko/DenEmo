@@ -9,36 +9,59 @@ namespace DenEmo.Core
     /// AnimationMode を使わないブレンドシェイプ専用のエディタプレビュー。
     /// （AnimationMode.StartAnimationMode はボーントランスフォームまでリセットするため使わない）
     /// blendShape.* カーブのみを評価して SMR にウェイトを直接書き込む。
-    /// カーブは AnimationClipModel のトラックキャッシュを参照し、Revision の変化で
-    /// インデックスマップだけを再構築する。
+    ///
+    /// 大規模シェイプ（1000〜2000 個、Write Defaults OFF で大半が固定 0 キー）への最適化:
+    ///  - Mesh のシェイプ名→インデックスを辞書キャッシュ（O(N²) GetBlendShapeIndex 連打を回避）
+    ///  - 値が時間変化しない定数トラックを分離し、初回反映後の再生／スクラブ中は変化するトラックのみ評価
+    ///  - 前回書き込み値と同一なら SetBlendShapeWeight をスキップ
+    ///  - 評価値をそのまま ShapeKeyItem.Value へ書き戻し、毎フレームの GetBlendShapeWeight 読み戻しを全廃
     /// </summary>
     public class AnimationPreviewController
     {
+        private struct SampleTarget
+        {
+            public int            BlendShapeIndex;
+            public AnimationTrack Track;
+            public ShapeKeyItem   Item;
+            public float          LastWeight;
+            public bool           HasWritten;
+        }
+
         private AnimationClipModel _clipModel;
         private ShapeKeyModel      _shapeModel;
         private bool               _isActive;
         private float[]            _savedWeights;
 
-        // ブレンドシェイプインデックス → 評価対象トラック のマップ
-        private readonly List<(int blendShapeIndex, AnimationTrack track)> _sampleTargets
-            = new List<(int, AnimationTrack)>();
-        // SyncValuesFromMesh の対象を評価対象シェイプのみに絞るための名前集合
-        private readonly HashSet<string> _sampleNames = new HashSet<string>();
-        // 上記名前に対応する ShapeKeyItem 参照（全 Items 走査を避けるための直接リスト）
-        private readonly List<ShapeKeyItem> _sampleItems = new List<ShapeKeyItem>();
-        private int _sampleItemsGeneration = -1;
-        private int _mappedRevision = -1;
+        // Mesh のシェイプ名 → インデックス辞書（メッシュ単位でキャッシュ）
+        private Mesh                          _indexedMesh;
+        private int                           _indexedShapeCount = -1;
+        private readonly Dictionary<string, int> _meshShapeIndices = new Dictionary<string, int>();
+
+        // 全トラック対象と、そのうち時間変化するトラックのみのインデックス一覧
+        private readonly List<SampleTarget> _sampleTargets   = new List<SampleTarget>();
+        private readonly List<int>          _animatedIndices = new List<int>();
+        private readonly Dictionary<string, ShapeKeyItem> _itemLookup = new Dictionary<string, ShapeKeyItem>();
+
+        private int  _mappedRevision        = -1;
+        private int  _mappedCurveVersion    = -1;
+        private int  _sampleItemsGeneration = -1;
         private Mesh _mappedMesh;
+        private bool _needsFullSample = true;
 
         public bool IsActive => _isActive;
+
+        /// <summary>次回の SampleAt で定数トラックも含めて全トラックを強制再反映する。</summary>
+        public void ForceNextFullSample() => _needsFullSample = true;
 
         // ─── Preview lifecycle ────────────────────────────────────────────────
 
         public void Start(AnimationClipModel clipModel, ShapeKeyModel shapeModel)
         {
-            _clipModel  = clipModel;
-            _shapeModel = shapeModel;
-            _mappedRevision = -1;
+            _clipModel          = clipModel;
+            _shapeModel         = shapeModel;
+            _mappedRevision     = -1;
+            _mappedCurveVersion = -1;
+            _needsFullSample    = true;
 
             SaveWeights();
             _isActive = true;
@@ -51,10 +74,11 @@ namespace DenEmo.Core
             RestoreWeights();
             _isActive = false;
             _sampleTargets.Clear();
-            _sampleNames.Clear();
-            _sampleItems.Clear();
+            _animatedIndices.Clear();
             _sampleItemsGeneration = -1;
-            _mappedRevision = -1;
+            _mappedRevision        = -1;
+            _mappedCurveVersion    = -1;
+            _needsFullSample       = true;
         }
 
         // ─── Sampling ─────────────────────────────────────────────────────────
@@ -72,17 +96,41 @@ namespace DenEmo.Core
 
             EnsureSampleTargets(smr);
 
-            foreach (var (index, track) in _sampleTargets)
-                smr.SetBlendShapeWeight(index, track.PreviewCurve.Evaluate(time));
-
-            // 高頻度で呼ばれるため、同期はトラック対象アイテムのみを直接ループ（全 Items 走査を回避）。
-            // Items が作り直された（世代変化）ときだけ参照リストを再収集する。
-            if (_sampleItemsGeneration != _shapeModel.ItemsGeneration)
+            if (_needsFullSample)
             {
-                _shapeModel.CollectItemsByName(_sampleNames, _sampleItems);
-                _sampleItemsGeneration = _shapeModel.ItemsGeneration;
+                for (int i = 0; i < _sampleTargets.Count; i++)
+                {
+                    var t = _sampleTargets[i];
+                    float val = t.Track.IsConstant
+                        ? t.Track.ConstantValue
+                        : t.Track.PreviewCurve.Evaluate(time);
+                    smr.SetBlendShapeWeight(t.BlendShapeIndex, val);
+                    t.LastWeight = val;
+                    t.HasWritten = true;
+                    _sampleTargets[i] = t;
+                    if (t.Item != null) t.Item.Value = val;
+                }
+                _needsFullSample = false;
             }
-            _shapeModel.SyncValues(_sampleItems);
+            else
+            {
+                // 高速パス: 時間変化するトラックのみ評価し、前回値から変化した分だけ SMR へ書き込む
+                for (int j = 0; j < _animatedIndices.Count; j++)
+                {
+                    int idx = _animatedIndices[j];
+                    var t   = _sampleTargets[idx];
+                    float val = t.Track.PreviewCurve.Evaluate(time);
+                    if (!t.HasWritten || !Mathf.Approximately(val, t.LastWeight))
+                    {
+                        smr.SetBlendShapeWeight(t.BlendShapeIndex, val);
+                        t.LastWeight = val;
+                        t.HasWritten = true;
+                        _sampleTargets[idx] = t;
+                        if (t.Item != null) t.Item.Value = val;
+                    }
+                }
+            }
+
             var sceneView = SceneView.lastActiveSceneView;
             if (sceneView != null) sceneView.Repaint();
         }
@@ -90,26 +138,95 @@ namespace DenEmo.Core
         private void EnsureSampleTargets(SkinnedMeshRenderer smr)
         {
             var mesh = smr.sharedMesh;
-            if (_mappedRevision == _clipModel.Revision && _mappedMesh == mesh) return;
+            bool structureChanged = _mappedRevision != _clipModel.Revision || _mappedMesh != mesh;
 
-            // Revision を確定させてからマップを作る（Tracks アクセスでキャッシュが再構築される）
-            var tracks = _clipModel.Tracks;
-            _mappedRevision = _clipModel.Revision;
-            _mappedMesh     = mesh;
-
-            _sampleTargets.Clear();
-            _sampleNames.Clear();
-            foreach (var track in tracks)
+            if (structureChanged)
             {
-                int index = mesh.GetBlendShapeIndex(track.ShapeName);
-                if (index >= 0)
+                EnsureMeshShapeIndexMap(mesh);
+
+                // Revision を確定させてからマップを作る（Tracks アクセスでキャッシュが再構築される）
+                var tracks = _clipModel.Tracks;
+                _mappedRevision        = _clipModel.Revision;
+                _mappedCurveVersion    = _clipModel.CurveVersion;
+                _mappedMesh            = mesh;
+                _sampleItemsGeneration = -1;
+                _needsFullSample       = true;
+
+                _sampleTargets.Clear();
+                _animatedIndices.Clear();
+                if (_sampleTargets.Capacity < tracks.Count) _sampleTargets.Capacity = tracks.Count;
+
+                for (int i = 0; i < tracks.Count; i++)
                 {
-                    _sampleTargets.Add((index, track));
-                    _sampleNames.Add(track.ShapeName);
+                    var track = tracks[i];
+                    if (_meshShapeIndices.TryGetValue(track.ShapeName, out int index))
+                    {
+                        int targetIdx = _sampleTargets.Count;
+                        _sampleTargets.Add(new SampleTarget
+                        {
+                            BlendShapeIndex = index,
+                            Track           = track,
+                            Item            = null,
+                            LastWeight      = 0f,
+                            HasWritten      = false,
+                        });
+                        if (!track.IsConstant) _animatedIndices.Add(targetIdx);
+                    }
                 }
             }
-            // 対象名が変わったので、次回 SampleAt でアイテム参照リストを作り直させる。
-            _sampleItemsGeneration = -1;
+            else if (_mappedCurveVersion != _clipModel.CurveVersion)
+            {
+                // 単一トラック編集などでカーブ内容が変わった: 定数/変化の分類だけ再構築する
+                _mappedCurveVersion = _clipModel.CurveVersion;
+                _needsFullSample    = true;
+                _animatedIndices.Clear();
+                for (int i = 0; i < _sampleTargets.Count; i++)
+                {
+                    if (!_sampleTargets[i].Track.IsConstant)
+                        _animatedIndices.Add(i);
+                }
+            }
+
+            if (_sampleItemsGeneration != _shapeModel.ItemsGeneration)
+            {
+                BindShapeKeyItems(smr);
+                _sampleItemsGeneration = _shapeModel.ItemsGeneration;
+            }
+        }
+
+        private void EnsureMeshShapeIndexMap(Mesh mesh)
+        {
+            int count = mesh.blendShapeCount;
+            if (_indexedMesh == mesh && _indexedShapeCount == count) return;
+
+            _indexedMesh       = mesh;
+            _indexedShapeCount = count;
+            _meshShapeIndices.Clear();
+            for (int i = 0; i < count; i++)
+            {
+                string name = mesh.GetBlendShapeName(i);
+                if (!_meshShapeIndices.ContainsKey(name))
+                    _meshShapeIndices[name] = i;
+            }
+        }
+
+        private void BindShapeKeyItems(SkinnedMeshRenderer smr)
+        {
+            _itemLookup.Clear();
+            var items = _shapeModel.Items;
+            for (int i = 0; i < items.Count; i++)
+            {
+                var it = items[i];
+                if (it.OwnerSmr == smr || it.OwnerSmr == null)
+                    _itemLookup[it.Name] = it;
+            }
+
+            for (int i = 0; i < _sampleTargets.Count; i++)
+            {
+                var t = _sampleTargets[i];
+                _itemLookup.TryGetValue(t.Track.ShapeName, out t.Item);
+                _sampleTargets[i] = t;
+            }
         }
 
         // ─── Weight save / restore ────────────────────────────────────────────

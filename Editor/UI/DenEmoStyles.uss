@@ -370,6 +370,17 @@
     flex-shrink: 0;
 }
 
+.dennoko-root .dennoko-tl-virtual-host {
+    position: relative;
+    flex-shrink: 0;
+}
+
+.dennoko-root .dennoko-tl-track-row--virtual {
+    position: absolute;
+    left: 0;
+    right: 0;
+}
+
 .dennoko-root .dennoko-tl-left {
     flex-shrink: 0;
     position: relative;
@@ -820,6 +831,17 @@
 
 .dennoko-root .dennoko-list-scroll #unity-content-container > * {
     flex-shrink: 0;
+}
+
+.dennoko-root .dennoko-list-virtual-host {
+    position: relative;
+    flex-shrink: 0;
+}
+
+.dennoko-root .dennoko-list-virtual-row {
+    position: absolute;
+    left: 0;
+    right: 0;
 }
 
 .dennoko-root .dennoko-list-mesh-header {

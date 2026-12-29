@@ -29,6 +29,8 @@ namespace DenEmo.UI
         public HashSet<string> TrackShapeNames;
         /// <summary>トラックのみ表示フィルターが有効か。</summary>
         public bool TrackFilterEnabled;
+        /// <summary>トラック集合の世代番号（TrackFilterEnabled 時の差分検知用）。</summary>
+        public int TrackRevision;
         /// <summary>トラックのみ表示フィルターを切り替える。</summary>
         public Action OnToggleTrackFilter;
         /// <summary>
@@ -151,7 +153,10 @@ namespace DenEmo.UI
             _gestureOriginalCurves.Clear();
             ClipModel.MarkDirty();
             if (Preview.IsActive)
+            {
+                Preview.ForceNextFullSample();
                 Preview.SampleAt(ClipModel.CurrentTime);
+            }
         }
 
         // ─── Preview management ───────────────────────────────────────────────
@@ -239,6 +244,7 @@ namespace DenEmo.UI
             {
                 StatusSink?.Invoke(DenEmoLoc.Tf("status.anim.tweaksDiscarded", _unrecordedTweaks.Count), 2);
                 _unrecordedTweaks.Clear();
+                Preview.ForceNextFullSample();
             }
         }
 
@@ -383,8 +389,10 @@ namespace DenEmo.UI
                         }
                         else if (ClipModel.Clip != null)
                         {
-                            // クリップに記録されない一時変更。シーク時に破棄される旨を警告するため記憶する
+                            // クリップに記録されない一時変更。シーク時に破棄される旨を警告するため記憶し、
+                            // 次回の SampleAt で定数トラックや同値スキップも含めて確実にクリップ値へ戻させる
                             _unrecordedTweaks.Add(item.Name);
+                            Preview.ForceNextFullSample();
                         }
                     },
 
@@ -409,6 +417,7 @@ namespace DenEmo.UI
             _drawContext.IsRecording        = IsRecording;
             _drawContext.TrackFilterEnabled = TrackFilterEnabled;
             _drawContext.TrackShapeNames    = TrackFilterEnabled ? GetTrackNameSet() : null;
+            _drawContext.TrackRevision      = ClipModel.Revision;
             return _drawContext;
         }
 

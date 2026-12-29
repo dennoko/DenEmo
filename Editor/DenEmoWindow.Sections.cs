@@ -606,9 +606,7 @@ namespace DenEmo
             }
             else
             {
-                int keyTotal = 0;
-                foreach (var track in tracks)
-                    keyTotal += track.KeyTimes.Length;
+                int keyTotal = _animModeUI.ClipModel.TotalKeyCount;
                 f.InfoText    = DenEmoLoc.Tf("ui.animMode.keyStats", tracks.Count, keyTotal);
                 f.InfoTooltip = null;
                 f.InfoWarning = false;
