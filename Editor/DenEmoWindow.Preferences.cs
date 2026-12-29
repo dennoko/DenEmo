@@ -225,21 +225,27 @@ namespace DenEmo
                 collapsedGroups.Count == 0 ? "" : string.Join(",", collapsedGroups));
         }
 
-        // ─── Snapshot ─────────────────────────────────────────────────────────
+        // ─── Snapshot（ユーザー手動スナップショット。一覧更新やモード切替では上書きしない） ──
 
         private const string SnapshotV2Prefix = "v2\n";
+
+        // snapshotValues がどの対象メッシュのものか（InstanceID）。別アバターの値を復元しないために照合する
+        private int _snapshotTargetId;
+
+        private int CurrentTargetId()
+            => _model.TargetSkinnedMesh != null ? _model.TargetSkinnedMesh.GetInstanceID() : 0;
 
         private static string MakeSnapshotKey(ShapeKeyItem item)
             => (item.SmrPath ?? "") + "\t" + item.Name;
 
-        private void CreateSnapshot(bool loadTime)
+        private void CreateSnapshot()
         {
             if (_model.Items.Count == 0) return;
             snapshotValues = new Dictionary<string, float>(_model.Items.Count, StringComparer.Ordinal);
             foreach (var item in _model.Items)
                 snapshotValues[MakeSnapshotKey(item)] = item.Value;
-            if (!loadTime)
-                SaveSnapshotPrefs();
+            _snapshotTargetId = CurrentTargetId();
+            SaveSnapshotPrefs();
         }
 
         private void SaveSnapshotPrefs()
@@ -250,43 +256,37 @@ namespace DenEmo
             sb.Append(SnapshotV2Prefix);
             foreach (var kv in snapshotValues)
                 sb.Append(kv.Key).Append('\t').Append(kv.Value.ToString(ic)).Append('\n');
-            DenEmoProjectPrefs.SetString("DenEmo_Snapshot", sb.ToString());
+
+            // 対象ごとに保存する。永続 ID が無い未保存シーンでは同一セッション内だけ保持する
+            var gid = DenEmoProjectPrefs.ToGlobalIdString(_model.TargetSkinnedMesh);
+            if (!string.IsNullOrEmpty(gid)) DenEmoProjectPrefs.SetString(PrefSnapshotPrefix + gid, sb.ToString());
+            SessionState.SetString(PrefSnapshotPrefix + CurrentTargetId(), sb.ToString());
         }
 
-        /// <summary>メモリ上にスナップショットが無ければプロジェクト設定から復元する。</summary>
+        private const string PrefSnapshotPrefix = "DenEmo_Snapshot|";
+
+        /// <summary>現在の対象のスナップショットがメモリ上に無ければ、保存済みのものを読み込む。</summary>
         private void EnsureSnapshotLoaded()
         {
-            if (snapshotValues != null && snapshotValues.Count > 0) return;
-            var s = DenEmoProjectPrefs.GetString("DenEmo_Snapshot");
-            if (string.IsNullOrEmpty(s)) return;
+            int targetId = CurrentTargetId();
+            if (snapshotValues != null && _snapshotTargetId == targetId) return;
+            snapshotValues    = null;
+            _snapshotTargetId = targetId;
+            if (targetId == 0) return;
+
+            var gid = DenEmoProjectPrefs.ToGlobalIdString(_model.TargetSkinnedMesh);
+            var s   = string.IsNullOrEmpty(gid) ? "" : DenEmoProjectPrefs.GetString(PrefSnapshotPrefix + gid);
+            if (string.IsNullOrEmpty(s)) s = SessionState.GetString(PrefSnapshotPrefix + targetId, "");
+            if (!s.StartsWith(SnapshotV2Prefix, StringComparison.Ordinal)) return;
+
             var ic = System.Globalization.CultureInfo.InvariantCulture;
             snapshotValues = new Dictionary<string, float>(StringComparer.Ordinal);
-
-            if (s.StartsWith(SnapshotV2Prefix, StringComparison.Ordinal))
+            foreach (var line in s.Substring(SnapshotV2Prefix.Length).Split(new[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries))
             {
-                var body = s.Substring(SnapshotV2Prefix.Length);
-                foreach (var line in body.Split(new[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries))
-                {
-                    int sep = line.LastIndexOf('\t');
-                    if (sep <= 0) continue;
-                    string k = line.Substring(0, sep);
-                    string vStr = line.Substring(sep + 1);
-                    if (float.TryParse(vStr, System.Globalization.NumberStyles.Float, ic, out var f))
-                        snapshotValues[k] = f;
-                }
-            }
-            else
-            {
-                // 旧フォーマット (カンマ区切り数値列) はシェイプキー数が一致する場合のみ復元
-                var parts = s.Split(',');
-                if (parts.Length == _model.Items.Count)
-                {
-                    for (int i = 0; i < parts.Length; i++)
-                    {
-                        float f = float.TryParse(parts[i], System.Globalization.NumberStyles.Float, ic, out var v) ? v : 0f;
-                        snapshotValues[MakeSnapshotKey(_model.Items[i])] = f;
-                    }
-                }
+                int sep = line.LastIndexOf('\t');
+                if (sep <= 0) continue;
+                if (float.TryParse(line.Substring(sep + 1), System.Globalization.NumberStyles.Float, ic, out var f))
+                    snapshotValues[line.Substring(0, sep)] = f;
             }
         }
 
@@ -298,11 +298,13 @@ namespace DenEmo
             var recordedSmrs = new HashSet<SkinnedMeshRenderer>();
             foreach (var item in _model.Items)
             {
+                // 撮影後に追加されたメッシュ・シェイプは対象外（0 で上書きしない）
+                if (!snapshotValues.TryGetValue(MakeSnapshotKey(item), out var val)) continue;
+
                 var smr = item.OwnerSmr ?? _model.TargetSkinnedMesh;
                 if (smr != null && recordedSmrs.Add(smr))
                     Undo.RecordObject(smr, "Restore Snapshot");
 
-                float val = snapshotValues.TryGetValue(MakeSnapshotKey(item), out var v) ? v : 0f;
                 item.Value = val;
                 if (smr != null) smr.SetBlendShapeWeight(item.Index, val);
             }
@@ -326,6 +328,154 @@ namespace DenEmo
                 snapshotValues.TryGetValue(MakeSnapshotKey(item), out float baseVal);
                 return !Mathf.Approximately(item.Value, baseVal);
             };
+        }
+
+        // ─── Animation モード突入時の元ウェイト控え（手動スナップショットと分離） ──
+
+        private void CaptureAnimEntryWeights()
+        {
+            // Play Mode 中の値（Animator が動かした表情）を編集シーンへ書き戻さないよう、控えない
+            _animEntryWeights = null;
+            if (EditorApplication.isPlayingOrWillChangePlaymode) return;
+
+            _animEntryWeights = new Dictionary<SkinnedMeshRenderer, float[]>();
+            foreach (var smr in GetAllTargetMeshes())
+            {
+                if (smr == null || smr.sharedMesh == null) continue;
+                int count = smr.sharedMesh.blendShapeCount;
+                var weights = new float[count];
+                for (int i = 0; i < count; i++)
+                    weights[i] = smr.GetBlendShapeWeight(i);
+                _animEntryWeights[smr] = weights;
+            }
+        }
+
+        private void RestoreAnimEntryWeights()
+        {
+            if (_animEntryWeights == null) return;
+            foreach (var kv in _animEntryWeights)
+            {
+                var smr = kv.Key;
+                if (smr == null || smr.sharedMesh == null || kv.Value == null) continue;
+                int count = Mathf.Min(kv.Value.Length, smr.sharedMesh.blendShapeCount);
+                for (int i = 0; i < count; i++)
+                    smr.SetBlendShapeWeight(i, kv.Value[i]);
+            }
+            _animEntryWeights = null;
+            _model.SyncValuesFromMesh();
+        }
+
+        // ─── Target mesh persistence (GlobalObjectId + SessionState fallback) ──
+
+        private const string PrefMainTargetGid        = "DenEmo_LastTargetGlobalId";
+        private const string PrefAddTargetsGids       = "DenEmo_AdditionalTargetGlobalIds";
+        private const string SessionMainTargetIdKey   = "DenEmo_Session_MainTargetInstanceId";
+        private const string SessionAddTargetIdsKey   = "DenEmo_Session_AddTargetInstanceIds";
+        private const string SessionTimelineClipKey   = "DenEmo_Session_TimelineClipGuid";
+        private const string SessionTimelineTimeKey   = "DenEmo_Session_TimelineTime";
+        private const string SessionTimelineLoopKey   = "DenEmo_Session_TimelineLoop";
+        private const string SessionTimelineLengthKey = "DenEmo_Session_TimelineLength";
+
+        private static SkinnedMeshRenderer ResolveSmrFromGlobalId(string gidStr)
+        {
+            if (string.IsNullOrEmpty(gidStr)) return null;
+            if (!GlobalObjectId.TryParse(gidStr, out var gid) || gid.identifierType == 0) return null;
+            return GlobalObjectId.GlobalObjectIdentifierToObjectSlow(gid) as SkinnedMeshRenderer;
+        }
+
+        /// <summary>
+        /// 対象メッシュを保存する。Play Mode 中の変更は保存せず、終了後に編集時の対象へ戻す。
+        /// シーン未読込などで対象が無いだけのときは、保存済みの対象を消さない（✕ で外したときのみ空にする）。
+        /// </summary>
+        private void SaveTargetPrefs()
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode) return;
+            var main = _model.TargetSkinnedMesh;
+            if (main == null && !_hasManuallyCleared) return;
+
+            DenEmoProjectPrefs.SetString(PrefMainTargetGid, DenEmoProjectPrefs.ToGlobalIdString(main));
+            SessionState.SetInt(SessionMainTargetIdKey, main != null ? main.GetInstanceID() : 0);
+
+            var gids = new List<string>();
+            var sessionIds = new List<string>();
+            foreach (var smr in _additionalTargets)
+            {
+                if (smr == null) continue;
+                var g = DenEmoProjectPrefs.ToGlobalIdString(smr);
+                if (!string.IsNullOrEmpty(g)) gids.Add(g);
+                sessionIds.Add(smr.GetInstanceID().ToString());
+            }
+            DenEmoProjectPrefs.SetString(PrefAddTargetsGids, string.Join("\n", gids));
+            SessionState.SetString(SessionAddTargetIdsKey, string.Join(",", sessionIds));
+        }
+
+        /// <summary>保存済みのメイン対象を解決する。シーン未読込などで見つからなければ null。</summary>
+        private static SkinnedMeshRenderer ResolveSavedMainTarget()
+        {
+            var main = ResolveSmrFromGlobalId(DenEmoProjectPrefs.GetString(PrefMainTargetGid, ""));
+            if (main != null) return main;
+            // 未保存シーン用フォールバック（同一 Unity セッション内限定）
+            int sessionId = SessionState.GetInt(SessionMainTargetIdKey, 0);
+            return sessionId != 0 ? EditorUtility.InstanceIDToObject(sessionId) as SkinnedMeshRenderer : null;
+        }
+
+        private void LoadAdditionalTargets()
+        {
+            _additionalTargets.Clear();
+            var lineSep = new[] { '\n', '\r' };
+            foreach (var line in DenEmoProjectPrefs.GetString(PrefAddTargetsGids, "").Split(lineSep, StringSplitOptions.RemoveEmptyEntries))
+            {
+                var smr = ResolveSmrFromGlobalId(line);
+                if (smr != null && !_additionalTargets.Contains(smr)) _additionalTargets.Add(smr);
+            }
+            // 未保存シーンのメッシュは永続 ID を持たないため、同一セッション内の InstanceID で補う
+            foreach (var part in SessionState.GetString(SessionAddTargetIdsKey, "").Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (!int.TryParse(part, out int id)) continue;
+                var smr = EditorUtility.InstanceIDToObject(id) as SkinnedMeshRenderer;
+                if (smr != null && !_additionalTargets.Contains(smr)) _additionalTargets.Add(smr);
+            }
+        }
+
+        private void LoadTargetPrefs()
+        {
+            LoadAdditionalTargets();
+            var main = ResolveSavedMainTarget();
+            if (main == null) return;
+            _model.SetTarget(main);
+            RefreshListAndCache();
+        }
+
+        // ─── Timeline session state（ドメインリロードを跨いで現在時刻・ループ・長さを保持） ──
+
+        private void SaveTimelineSessionState()
+        {
+            var clip = _animModeUI?.ClipModel?.Clip;
+            if (clip == null)
+            {
+                SessionState.SetString(SessionTimelineClipKey, "");
+                return;
+            }
+            SessionState.SetString(SessionTimelineClipKey, DenEmoProjectPrefs.ToGlobalIdString(clip));
+            SessionState.SetFloat(SessionTimelineTimeKey, _animModeUI.ClipModel.CurrentTime);
+            SessionState.SetBool(SessionTimelineLoopKey, _animModeUI.ClipModel.SmoothLoopEnabled);
+            SessionState.SetFloat(SessionTimelineLengthKey, _animModeUI.ClipModel.ClipLength);
+        }
+
+        private void RestoreTimelineSessionState(AnimationClip clip)
+        {
+            var clipId = DenEmoProjectPrefs.ToGlobalIdString(clip);
+            if (string.IsNullOrEmpty(clipId)) return;
+            if (SessionState.GetString(SessionTimelineClipKey, "") != clipId) return;
+
+            var m = _animModeUI.ClipModel;
+            float savedLen = SessionState.GetFloat(SessionTimelineLengthKey, 0f);
+            if (savedLen > 0f) m.ClipLength = savedLen;
+
+            m.SmoothLoopEnabled = SessionState.GetBool(SessionTimelineLoopKey, false);
+
+            float savedTime = SessionState.GetFloat(SessionTimelineTimeKey, 0f);
+            m.CurrentTime = Mathf.Clamp(savedTime, 0f, m.ClipLength);
         }
     }
 }

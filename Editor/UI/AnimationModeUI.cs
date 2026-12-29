@@ -110,7 +110,8 @@ namespace DenEmo.UI
 
         public void OnEnable(ShapeKeyModel shapeModel)
         {
-            if (ClipModel.Clip != null && shapeModel.TargetSkinnedMesh != null)
+            if (!EditorApplication.isPlayingOrWillChangePlaymode
+                && ClipModel.Clip != null && shapeModel.TargetSkinnedMesh != null)
                 StartPreview(shapeModel);
         }
 
@@ -163,6 +164,7 @@ namespace DenEmo.UI
 
         public void StartPreview(ShapeKeyModel shapeModel)
         {
+            if (EditorApplication.isPlayingOrWillChangePlaymode) return;
             if (shapeModel?.TargetSkinnedMesh == null) return;
             ClipModel.SmrPath = ShapeKeyModel.ComputeSmrPath(shapeModel.TargetSkinnedMesh);
             Preview.Start(ClipModel, shapeModel);
@@ -173,6 +175,54 @@ namespace DenEmo.UI
             FlushPendingRecords(force: true);
             Playback.Stop();
             Preview.Stop();
+            _suspendedSmr     = null;
+            _suspendedWeights = null;
+        }
+
+        // シーン保存のために一時停止したプレビューの表示中ウェイト（未記録の調整を含む）
+        private SkinnedMeshRenderer _suspendedSmr;
+        private float[]             _suspendedWeights;
+
+        /// <summary>
+        /// プレビューを一時停止して元のウェイトへ戻す。表示中の値は控えておき ResumePreview で戻す。
+        /// 停止中なら何もしないため、複数シーンの保存で続けて呼ばれてもよい。
+        /// </summary>
+        public void SuspendPreview(ShapeKeyModel shapeModel)
+        {
+            if (!Preview.IsActive) return;
+            FlushPendingRecords(force: true);
+
+            var smr = shapeModel?.TargetSkinnedMesh;
+            float[] weights = null;
+            if (smr != null && smr.sharedMesh != null)
+            {
+                weights = new float[smr.sharedMesh.blendShapeCount];
+                for (int i = 0; i < weights.Length; i++)
+                    weights[i] = smr.GetBlendShapeWeight(i);
+            }
+            StopPreview();
+            _suspendedSmr     = smr;
+            _suspendedWeights = weights;
+        }
+
+        /// <summary>SuspendPreview で止めたプレビューを再開し、未記録の調整を含む表示値を戻す。</summary>
+        public void ResumePreview(ShapeKeyModel shapeModel)
+        {
+            var smr     = _suspendedSmr;
+            var weights = _suspendedWeights;
+            _suspendedSmr     = null;
+            _suspendedWeights = null;
+
+            if (weights == null || smr == null || smr.sharedMesh == null) return;
+            if (EditorApplication.isPlayingOrWillChangePlaymode) return;
+            if (Preview.IsActive || ClipModel.Clip == null || shapeModel?.TargetSkinnedMesh != smr) return;
+
+            StartPreview(shapeModel);
+            int count = Mathf.Min(weights.Length, smr.sharedMesh.blendShapeCount);
+            for (int i = 0; i < count; i++)
+                smr.SetBlendShapeWeight(i, weights[i]);
+            shapeModel.SyncValuesFromMesh();
+            Preview.ForceNextFullSample();
         }
 
         // ─── Pending record throttle ──────────────────────────────────────────
@@ -318,7 +368,9 @@ namespace DenEmo.UI
             StopPreview();
             ClipModel.SmoothLoopEnabled = false;
             ClipModel.SetClip(newClip);
-            if (newClip != null && shapeModel.TargetSkinnedMesh != null)
+            DenEmoProjectPrefs.SetClip("DenEmo_AnimClipGuid", newClip);
+            if (!EditorApplication.isPlayingOrWillChangePlaymode
+                && newClip != null && shapeModel.TargetSkinnedMesh != null)
                 StartPreview(shapeModel);
             window.Repaint();
         }
@@ -489,7 +541,8 @@ namespace DenEmo.UI
 
             StopPreview();
             ClipModel.SetClip(clip);
-            if (shapeModel.TargetSkinnedMesh != null)
+            DenEmoProjectPrefs.SetClip("DenEmo_AnimClipGuid", clip);
+            if (!EditorApplication.isPlayingOrWillChangePlaymode && shapeModel.TargetSkinnedMesh != null)
                 StartPreview(shapeModel);
             window.Repaint();
         }

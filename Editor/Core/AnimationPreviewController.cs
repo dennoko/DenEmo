@@ -27,10 +27,11 @@ namespace DenEmo.Core
             public bool           HasWritten;
         }
 
-        private AnimationClipModel _clipModel;
-        private ShapeKeyModel      _shapeModel;
-        private bool               _isActive;
-        private float[]            _savedWeights;
+        private AnimationClipModel  _clipModel;
+        private ShapeKeyModel       _shapeModel;
+        private bool                _isActive;
+        private SkinnedMeshRenderer _savedSmr;
+        private float[]             _savedWeights;
 
         // Mesh のシェイプ名 → インデックス辞書（メッシュ単位でキャッシュ）
         private Mesh                          _indexedMesh;
@@ -57,6 +58,10 @@ namespace DenEmo.Core
 
         public void Start(AnimationClipModel clipModel, ShapeKeyModel shapeModel)
         {
+            if (EditorApplication.isPlayingOrWillChangePlaymode) return;
+            // 既存のプレビューが残っている場合は必ず退避元の SMR へ復元してから開始する
+            if (_isActive) Stop();
+
             _clipModel          = clipModel;
             _shapeModel         = shapeModel;
             _mappedRevision     = -1;
@@ -88,7 +93,7 @@ namespace DenEmo.Core
         /// </summary>
         public void SampleAt(float time)
         {
-            if (!_isActive) return;
+            if (!_isActive || EditorApplication.isPlayingOrWillChangePlaymode) return;
             if (_clipModel?.Clip == null) return;
 
             var smr = _shapeModel?.TargetSkinnedMesh;
@@ -234,8 +239,9 @@ namespace DenEmo.Core
         private void SaveWeights()
         {
             var smr = _shapeModel?.TargetSkinnedMesh;
-            if (smr == null || smr.sharedMesh == null) { _savedWeights = null; return; }
+            if (smr == null || smr.sharedMesh == null) { _savedSmr = null; _savedWeights = null; return; }
             int count = smr.sharedMesh.blendShapeCount;
+            _savedSmr     = smr;
             _savedWeights = new float[count];
             for (int i = 0; i < count; i++)
                 _savedWeights[i] = smr.GetBlendShapeWeight(i);
@@ -243,11 +249,18 @@ namespace DenEmo.Core
 
         private void RestoreWeights()
         {
-            var smr = _shapeModel?.TargetSkinnedMesh;
-            if (smr == null || smr.sharedMesh == null || _savedWeights == null) { _savedWeights = null; return; }
+            // 対象メッシュが差し替わった後でも、必ず退避元の SMR へ書き戻す
+            var smr = _savedSmr;
+            if (smr == null || smr.sharedMesh == null || _savedWeights == null)
+            {
+                _savedSmr     = null;
+                _savedWeights = null;
+                return;
+            }
             int count = Mathf.Min(_savedWeights.Length, smr.sharedMesh.blendShapeCount);
             for (int i = 0; i < count; i++)
                 smr.SetBlendShapeWeight(i, _savedWeights[i]);
+            _savedSmr     = null;
             _savedWeights = null;
         }
     }

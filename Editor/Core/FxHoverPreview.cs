@@ -32,6 +32,11 @@ namespace DenEmo.Core
         /// </summary>
         public void SetHover(AnimationClip clip)
         {
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+            {
+                Stop();
+                return;
+            }
             if (clip == null)
             {
                 _pendingClip = null;
@@ -53,6 +58,11 @@ namespace DenEmo.Core
         /// <summary>デバウンス消化とループ時間の進行。EditorApplication.update 系から呼ぶ。</summary>
         public void Tick()
         {
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+            {
+                if (_activeClip != null || _pendingClip != null) Stop();
+                return;
+            }
             double now = EditorApplication.timeSinceStartup;
 
             if (_pendingClip != null && now - _pendingSince >= HoverDelaySec)

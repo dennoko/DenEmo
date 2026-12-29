@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 using UnityEngine.UIElements;
 using DenEmo.Models;
 using DenEmo.Core;
@@ -77,7 +79,9 @@ namespace DenEmo
         private AnimationClip overwriteTargetClip = null;
 
         // 「アニメーションを読み込む」で取り込んだ blendShape 以外のカーブ。保存時に書き出す。
+        // ドメインリロード時は _hasImportedExtraCurves と loadedClip から自動復元する。
         private DenEmo.Core.ExtraCurveSet _importedExtraCurves = null;
+        private bool _hasImportedExtraCurves = false;
 
         private HashSet<string> collapsedGroups = new HashSet<string>();
 
@@ -89,6 +93,8 @@ namespace DenEmo
         private bool   includeFlagsDirty         = false;
         private double lastIncludeFlagsChangeTime = 0;
         private Dictionary<string, float> snapshotValues = null;
+        // Animation モード突入時の元ウェイト控え（手動スナップショット snapshotValues とは完全に分離する）
+        private Dictionary<SkinnedMeshRenderer, float[]> _animEntryWeights = null;
 
         // ─── UI Toolkit chrome (CreateGUI で構築) ────────────────────────────
         private const string ToolName          = "DenEmo";
@@ -158,64 +164,45 @@ namespace DenEmo
             if (float.TryParse(DenEmoProjectPrefs.GetString("DenEmo_VertexPreviewSize", "1"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float pvSize))
                 VertexPreviewSizeMultiplier = pvSize;
 
-            _additionalTargets.Clear();
-            var addIds = DenEmoProjectPrefs.GetString("DenEmo_AdditionalTargets", "");
-            if (!string.IsNullOrEmpty(addIds))
-            {
-                foreach (var part in addIds.Split(','))
-                {
-                    if (string.IsNullOrEmpty(part)) continue;
-                    if (int.TryParse(part, out int id))
-                    {
-                        var smr = EditorUtility.InstanceIDToObject(id) as SkinnedMeshRenderer;
-                        if (smr != null) _additionalTargets.Add(smr);
-                    }
-                }
-            }
-
-            var overwriteGuid = DenEmoProjectPrefs.GetString("DenEmo_OverwriteClipGuid", "");
-            if (!string.IsNullOrEmpty(overwriteGuid))
-            {
-                var clipAssetPath = AssetDatabase.GUIDToAssetPath(overwriteGuid);
-                if (!string.IsNullOrEmpty(clipAssetPath))
-                    overwriteTargetClip = AssetDatabase.LoadAssetAtPath<AnimationClip>(clipAssetPath);
-            }
-
-            var last = DenEmoProjectPrefs.GetString("DenEmo_LastTarget", string.Empty);
-            if (!string.IsNullOrEmpty(last))
-            {
-                var lastObj = EditorUtility.InstanceIDToObject(Convert.ToInt32(last)) as SkinnedMeshRenderer;
-                if (lastObj != null)
-                {
-                    _model.SetTarget(lastObj);
-                    RefreshListAndCache();
-                }
-            }
-
-            Undo.undoRedoPerformed += OnUndoRedo;
-            EditorApplication.update += OnEditorUpdate;
-            SceneView.duringSceneGui += OnSceneGUI;
-            EditorApplication.hierarchyChanged += OnHierarchyChanged;
-            SetStatus(DenEmoLoc.T("status.ready"), 0, 0);
-            LoadCollapsedGroupsPrefs();
-
             _currentMode = (EditorMode)DenEmoProjectPrefs.GetInt("DenEmo_Mode", 0);
             if (!System.Enum.IsDefined(typeof(EditorMode), _currentMode))
                 _currentMode = EditorMode.Pose; // 旧バージョンの無効なモード（削除された実験タブ等）への保険
             _model.IsAnimationMode = _currentMode == EditorMode.Animation;
 
-            var animClipGuid = DenEmoProjectPrefs.GetString("DenEmo_AnimClipGuid", "");
-            if (!string.IsNullOrEmpty(animClipGuid))
+            LoadTargetPrefs();
+
+            overwriteTargetClip = DenEmoProjectPrefs.GetClip("DenEmo_OverwriteClipGuid");
+
+            // 参照クリップと取り込み済み追加カーブをリロード後に復元する
+            _hasImportedExtraCurves = DenEmoProjectPrefs.GetBool("DenEmo_HasImportedExtraCurves", false);
+            loadedClip = DenEmoProjectPrefs.GetClip("DenEmo_LoadedClipGuid");
+            if (loadedClip != null && importExtraCurves && _hasImportedExtraCurves)
+                _importedExtraCurves = ExtraCurveSet.Capture(loadedClip);
+            else
+                _importedExtraCurves = null;
+
+            Undo.undoRedoPerformed += OnUndoRedo;
+            EditorApplication.update += OnEditorUpdate;
+            EditorApplication.playModeStateChanged += OnPlayModeStateChanged;
+            EditorSceneManager.sceneSaving += OnSceneSaving;
+            EditorSceneManager.sceneSaved += OnSceneSaved;
+            SceneView.duringSceneGui += OnSceneGUI;
+            EditorApplication.hierarchyChanged += OnHierarchyChanged;
+            SetStatus(DenEmoLoc.T("status.ready"), 0, 0);
+            LoadCollapsedGroupsPrefs();
+
+            var animClip = DenEmoProjectPrefs.GetClip("DenEmo_AnimClipGuid");
+            if (animClip != null)
             {
-                var animClipPath = AssetDatabase.GUIDToAssetPath(animClipGuid);
-                if (!string.IsNullOrEmpty(animClipPath))
-                {
-                    var animClip = AssetDatabase.LoadAssetAtPath<AnimationClip>(animClipPath);
-                    if (animClip != null) _animModeUI.ClipModel.SetClip(animClip);
-                }
+                _animModeUI.ClipModel.SetClip(animClip);
+                RestoreTimelineSessionState(animClip);
             }
 
-            _animModeUI.OnEnable(_model);
+            if (_currentMode == EditorMode.Animation)
+            {
+                CaptureAnimEntryWeights();
+                _animModeUI.OnEnable(_model);
+            }
             _animModeUI.StatusSink = (msg, lvl) => SetStatus(msg, lvl);
 
             _fxSetupUI.StatusSink = (msg, lvl) => SetStatus(msg, lvl);
@@ -232,7 +219,7 @@ namespace DenEmo
                 lastIncludeFlagsChangeTime = EditorApplication.timeSinceStartup;
             };
             _listUI.OnFavoriteChanged  = OnFavoriteChanged;
-            _listUI.OnSnapshotCreate  = () => CreateSnapshot(false);
+            _listUI.OnSnapshotCreate  = CreateSnapshot;
             _listUI.OnSnapshotRestore = RestoreSnapshot;
             _listUI.IsUnchanged       = IsShapeKeyUnchanged;
             _listUI.GetClipDiffChecker     = BuildClipDiffChecker;
@@ -246,9 +233,14 @@ namespace DenEmo
         {
             Undo.undoRedoPerformed -= OnUndoRedo;
             EditorApplication.update -= OnEditorUpdate;
+            EditorApplication.playModeStateChanged -= OnPlayModeStateChanged;
+            EditorSceneManager.sceneSaving -= OnSceneSaving;
+            EditorSceneManager.sceneSaved -= OnSceneSaved;
+            EditorApplication.delayCall -= ResumePreviewAfterSave;
             SceneView.duringSceneGui -= OnSceneGUI;
             EditorApplication.hierarchyChanged -= OnHierarchyChanged;
             _listUI.StopThrottle();
+            SaveTimelineSessionState();
             _animModeUI.OnDisable();
             _fxSetupUI.OnDisable();
             vertexPickMode = false;
@@ -256,13 +248,7 @@ namespace DenEmo
 
             if (includeFlagsDirty || _model.Items.Count > 0) SaveIncludeFlagsPrefsImmediate();
 
-            if (_model.TargetSkinnedMesh)
-                DenEmoProjectPrefs.SetString("DenEmo_LastTarget", _model.TargetSkinnedMesh.GetInstanceID().ToString());
-
-            var ids = new List<string>();
-            foreach (var smr in _additionalTargets)
-                if (smr != null) ids.Add(smr.GetInstanceID().ToString());
-            DenEmoProjectPrefs.SetString("DenEmo_AdditionalTargets", string.Join(",", ids));
+            SaveTargetPrefs();
 
             DenEmoProjectPrefs.SetString("DenEmo_SaveFolder",         saveFolder);
             DenEmoProjectPrefs.SetString("DenEmo_SearchText",         searchText);
@@ -281,32 +267,61 @@ namespace DenEmo
             DenEmoProjectPrefs.SetString("DenEmo_VertexPreviewSelectedColor", ColorToPrefsString(VertexPreviewSelectedColor));
             DenEmoProjectPrefs.SetString("DenEmo_VertexPreviewSize",          VertexPreviewSizeMultiplier.ToString("F4", System.Globalization.CultureInfo.InvariantCulture));
 
-            if (overwriteTargetClip != null)
-            {
-                var path = AssetDatabase.GetAssetPath(overwriteTargetClip);
-                DenEmoProjectPrefs.SetString("DenEmo_OverwriteClipGuid",
-                    string.IsNullOrEmpty(path) ? "" : AssetDatabase.AssetPathToGUID(path));
-            }
-            else
-            {
-                DenEmoProjectPrefs.SetString("DenEmo_OverwriteClipGuid", "");
-            }
-
-            if (_animModeUI.ClipModel.Clip != null)
-            {
-                var path = AssetDatabase.GetAssetPath(_animModeUI.ClipModel.Clip);
-                DenEmoProjectPrefs.SetString("DenEmo_AnimClipGuid",
-                    string.IsNullOrEmpty(path) ? "" : AssetDatabase.AssetPathToGUID(path));
-            }
-            else
-            {
-                DenEmoProjectPrefs.SetString("DenEmo_AnimClipGuid", "");
-            }
-
-            SaveSnapshotPrefs();
+            DenEmoProjectPrefs.SetClip("DenEmo_OverwriteClipGuid", overwriteTargetClip);
+            DenEmoProjectPrefs.SetClip("DenEmo_LoadedClipGuid", loadedClip);
+            DenEmoProjectPrefs.SetBool("DenEmo_HasImportedExtraCurves", _hasImportedExtraCurves);
+            DenEmoProjectPrefs.SetClip("DenEmo_AnimClipGuid", _animModeUI.ClipModel.Clip);
 
             SaveBlendValuesPrefs();
             SaveCollapsedGroupsPrefs();
+        }
+
+        private void OnPlayModeStateChanged(PlayModeStateChange state)
+        {
+            if (state == PlayModeStateChange.ExitingEditMode)
+            {
+                // Play Mode 突入時のシーン退避より前に、プレビュー表情を必ず元の SMR 値へ戻す
+                _animModeUI.StopPreview();
+                _fxSetupUI.Hover.Stop();
+            }
+            else if (state == PlayModeStateChange.EnteredEditMode)
+            {
+                // Play Mode 中の参照・値を引き継がないよう、編集シーンから対象を取り直す
+                _listUI.StopThrottle();
+                _animEntryWeights = null;
+                LoadTargetPrefs();
+                if (_currentMode == EditorMode.Animation) CaptureAnimEntryWeights();
+
+                if (_currentMode == EditorMode.Animation
+                    && _animModeUI.ClipModel.Clip != null
+                    && _model.TargetSkinnedMesh != null)
+                {
+                    _animModeUI.StartPreview(_model);
+                }
+            }
+        }
+
+        private void OnSceneSaving(Scene scene, string path)
+        {
+            // シーン保存にプレビュー表情が混入しないよう一時停止して元ウェイトへ戻す。
+            // 保存の失敗時や複数シーンの連続保存でも確実に再開するため、sceneSaved ではなく次のティックで戻す
+            _animModeUI.SuspendPreview(_model);
+            _fxSetupUI.Hover.Stop();
+            EditorApplication.delayCall -= ResumePreviewAfterSave;
+            EditorApplication.delayCall += ResumePreviewAfterSave;
+        }
+
+        private void ResumePreviewAfterSave()
+        {
+            if (this == null || _currentMode != EditorMode.Animation) return;
+            _animModeUI.ResumePreview(_model);
+        }
+
+        private void OnSceneSaved(Scene scene)
+        {
+            // 未保存シーンの初回保存で永続 ID が確定するため、対象とスナップショットを保存し直す
+            SaveTargetPrefs();
+            if (_snapshotTargetId == CurrentTargetId()) SaveSnapshotPrefs();
         }
 
         private void OnFocus()
@@ -745,8 +760,7 @@ namespace DenEmo
             if (_currentMode == EditorMode.Animation)
             {
                 _animModeUI.StopPreview();
-                if (snapshotValues != null && snapshotValues.Count > 0)
-                    RestoreSnapshot();
+                RestoreAnimEntryWeights();
             }
             else if (_currentMode == EditorMode.FxSetup)
             {
@@ -756,14 +770,19 @@ namespace DenEmo
             }
 
             _currentMode = mode;
+            DenEmoProjectPrefs.SetInt("DenEmo_Mode", (int)_currentMode);
             _model.IsAnimationMode = _currentMode == EditorMode.Animation;
             _model.BuildGroups();
 
             if (_currentMode == EditorMode.Animation)
             {
-                CreateSnapshot(false);
-                if (_animModeUI.ClipModel.Clip != null && _model.TargetSkinnedMesh != null)
+                CaptureAnimEntryWeights();
+                if (!EditorApplication.isPlayingOrWillChangePlaymode
+                    && _animModeUI.ClipModel.Clip != null
+                    && _model.TargetSkinnedMesh != null)
+                {
                     _animModeUI.StartPreview(_model);
+                }
             }
             else if (_currentMode == EditorMode.FxSetup)
             {
@@ -820,7 +839,6 @@ namespace DenEmo
             LoadIncludeFlagsPrefs();
             if (vertexFilterActive && selectedVertexIndex >= 0)
                 vertexMovedShapeIndices = _model.CollectShapeIndicesMovingVertex(selectedVertexIndex);
-            CreateSnapshot(true);
             UpdateVisibility();
         }
 
@@ -971,7 +989,10 @@ namespace DenEmo
         {
             if (_model.TargetSkinnedMesh != null || _hasManuallyCleared) return;
 
-            var bodyMesh = FindBodyMeshInSingleActiveAvatar();
+            // 起動時などシーンの読み込みが後になった場合は、自動選択より保存済みの対象を優先する
+            var bodyMesh = ResolveSavedMainTarget();
+            if (bodyMesh != null) LoadAdditionalTargets();
+            else                  bodyMesh = FindBodyMeshInSingleActiveAvatar();
             if (bodyMesh != null)
             {
                 if (_targetMainField != null)
@@ -980,8 +1001,10 @@ namespace DenEmo
                 }
                 else
                 {
+                    _animModeUI.StopPreview();
                     _model.SetTarget(bodyMesh);
                     RefreshListAndCache();
+                    SaveTargetPrefs();
                 }
             }
         }

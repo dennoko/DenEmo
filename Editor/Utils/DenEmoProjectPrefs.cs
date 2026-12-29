@@ -22,4 +22,29 @@ public static class DenEmoProjectPrefs
 
     public static void SetBool(string key, bool value) => EditorPrefs.SetBool(Scoped(key), value);
     public static bool GetBool(string key, bool defaultValue = false) => EditorPrefs.GetBool(Scoped(key), defaultValue);
+
+    /// <summary>
+    /// アセット参照を GlobalObjectId で保存する。GUID はファイル単位のため、
+    /// 複数クリップを含む FBX ではサブアセットを区別できない。
+    /// </summary>
+    public static void SetClip(string key, AnimationClip clip) => SetString(key, ToGlobalIdString(clip));
+
+    /// <summary>SetClip で保存したクリップを読み込む（旧バージョンの GUID 形式にも対応）。</summary>
+    public static AnimationClip GetClip(string key)
+    {
+        var s = GetString(key);
+        if (string.IsNullOrEmpty(s)) return null;
+        if (GlobalObjectId.TryParse(s, out var gid))
+            return GlobalObjectId.GlobalObjectIdentifierToObjectSlow(gid) as AnimationClip;
+        var path = AssetDatabase.GUIDToAssetPath(s);
+        return string.IsNullOrEmpty(path) ? null : AssetDatabase.LoadAssetAtPath<AnimationClip>(path);
+    }
+
+    /// <summary>永続 ID の文字列。未保存シーンのオブジェクト等、ID を確定できない場合は空文字。</summary>
+    public static string ToGlobalIdString(Object obj)
+    {
+        if (obj == null) return "";
+        var gid = GlobalObjectId.GetGlobalObjectIdSlow(obj);
+        return gid.identifierType == 0 || gid.targetObjectId == 0 || gid.assetGUID.Empty() ? "" : gid.ToString();
+    }
 }

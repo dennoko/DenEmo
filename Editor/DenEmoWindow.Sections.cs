@@ -155,6 +155,9 @@ namespace DenEmo
                 loadedClip = evt.newValue as AnimationClip;
                 // 参照クリップが変わったら、前のクリップから取り込んだカーブは破棄する
                 _importedExtraCurves = null;
+                _hasImportedExtraCurves = false;
+                DenEmoProjectPrefs.SetClip("DenEmo_LoadedClipGuid", loadedClip);
+                DenEmoProjectPrefs.SetBool("DenEmo_HasImportedExtraCurves", false);
                 UpdatePoseSourceCard();
             });
 
@@ -162,7 +165,13 @@ namespace DenEmo
             _poseSourceExtraToggle.RegisterValueChangedCallback(evt =>
             {
                 importExtraCurves = evt.newValue;
-                if (!importExtraCurves) _importedExtraCurves = null;
+                DenEmoProjectPrefs.SetBool("DenEmo_ImportExtraCurves", importExtraCurves);
+                if (!importExtraCurves)
+                {
+                    _importedExtraCurves = null;
+                    _hasImportedExtraCurves = false;
+                    DenEmoProjectPrefs.SetBool("DenEmo_HasImportedExtraCurves", false);
+                }
             });
 
             _poseSourceApply.clicked += () =>
@@ -171,6 +180,9 @@ namespace DenEmo
                 SetStatus(DenEmoLoc.T("status.applying"), 0, 0);
 
                 _importedExtraCurves = importExtraCurves ? ExtraCurveSet.Capture(loadedClip) : null;
+                _hasImportedExtraCurves = _importedExtraCurves != null && !_importedExtraCurves.IsEmpty;
+                DenEmoProjectPrefs.SetClip("DenEmo_LoadedClipGuid", loadedClip);
+                DenEmoProjectPrefs.SetBool("DenEmo_HasImportedExtraCurves", _hasImportedExtraCurves);
                 int extraCount = _importedExtraCurves != null ? _importedExtraCurves.Count : 0;
 
                 string res = AnimationExporter.ApplyAnimationToMesh(loadedClip, _model);
@@ -291,6 +303,7 @@ namespace DenEmo
             _poseOverwriteField.RegisterValueChangedCallback(evt =>
             {
                 overwriteTargetClip = evt.newValue as AnimationClip;
+                DenEmoProjectPrefs.SetClip("DenEmo_OverwriteClipGuid", overwriteTargetClip);
                 UpdateFooter();
             });
 
@@ -620,6 +633,10 @@ namespace DenEmo
         {
             _hasManuallyCleared = false;
             _listUI.StopThrottle();
+            // 対象を差し替える前に必ずプレビューを停止し、元の SMR へ退避値を戻す
+            _animModeUI.StopPreview();
+            _fxSetupUI.Hover.Stop();
+            _animEntryWeights = null;
             _model.SetTarget(newSmr);
             vertexPickMode = false;
             vertexFilterActive = false;
@@ -628,13 +645,14 @@ namespace DenEmo
             ClearVertexGuideCache();
             ClampMeshFilterIndex();
             RefreshListAndCache();
+            SaveTargetPrefs();
             if (_model.TargetSkinnedMesh != null)
-            {
-                CreateSnapshot(false);
                 SetStatus(DenEmoLoc.T("status.ready"), 0, 0);
-            }
             if (_currentMode == EditorMode.Animation)
+            {
+                CaptureAnimEntryWeights();
                 _animModeUI.OnTargetChanged(_model);
+            }
             else if (_currentMode == EditorMode.FxSetup)
                 _fxSetupUI.OnTargetChanged(_model);
             UpdateSectionCards();
@@ -648,10 +666,15 @@ namespace DenEmo
         {
             _hasManuallyCleared = true;
             _listUI.StopThrottle();
+            // 対象を外す際もプレビューを停止して元の SMR を復元する
+            _animModeUI.StopPreview();
+            _fxSetupUI.Hover.Stop();
+            _animEntryWeights = null;
             _model.SetTarget(null);
             ClampMeshFilterIndex();
             RefreshListAndCache();
-            // ホバープレビューのウェイト復元と検出状態のクリア
+            SaveTargetPrefs();
+            // ホバープレビューの検出状態のクリア
             if (_currentMode == EditorMode.FxSetup)
                 _fxSetupUI.OnTargetChanged(_model);
             UpdateSectionCards();
@@ -789,6 +812,7 @@ namespace DenEmo
         {
             ClampMeshFilterIndex();
             RefreshListAndCache();
+            SaveTargetPrefs();
             RebuildAdditionalTargetRows();
             UpdateSectionCards();
             UpdateFooter();
