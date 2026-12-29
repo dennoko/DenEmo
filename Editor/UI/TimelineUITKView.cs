@@ -1734,6 +1734,108 @@ namespace DenEmo.UI
             return n;
         }
 
+        // ─── 未登録シェイプへの初期値キー一括追加（0F 固定） ──────────────────
+
+        private bool IsUnkeyedInsertTarget(ShapeKeyItem item)
+        {
+            if (item == null || !item.IsVisible) return false;
+            if (item.IsVrcShape || item.IsLipSyncShape) return false;
+            var targetSmr = _model != null ? _model.TargetSkinnedMesh : null;
+            if (targetSmr == null) return false;
+            var owner = item.OwnerSmr != null ? item.OwnerSmr : targetSmr;
+            if (owner != targetSmr) return false;
+            return !_mode.ClipModel.TryGetTrack(item.Name, out _);
+        }
+
+        /// <summary>
+        /// 未登録シェイプの追加対象件数を返す。
+        /// 控えが無い（Play Mode 中等）場合は -1、キー有りのみフィルター有効中は 0 を返す。
+        /// </summary>
+        private int CountUnkeyedInsertTargets()
+        {
+            if (_model == null || _mode.ClipModel.Clip == null) return 0;
+            if (_mode.TrackFilterEnabled) return 0;
+            var provider = _mode.BaseWeightProvider;
+            if (provider == null) return -1;
+
+            int count = 0;
+            bool anyChecked = false;
+            foreach (var item in _model.Items)
+            {
+                if (!IsUnkeyedInsertTarget(item)) continue;
+                anyChecked = true;
+                if (!provider(item).HasValue) return -1;
+                count++;
+            }
+            // 対象 0 件でも控え自体が無い状態なら無効化（0 で代用しない）
+            if (!anyChecked && _model.Items.Count > 0 && !provider(_model.Items[0]).HasValue)
+                return -1;
+            return count;
+        }
+
+        private void InsertDefaultKeysForUnkeyed()
+        {
+            if (_model == null || _mode.ClipModel.Clip == null) return;
+            if (_mode.TrackFilterEnabled) return;
+            var provider = _mode.BaseWeightProvider;
+            if (provider == null) return;
+
+            var candidates = new List<(ShapeKeyItem item, float baseWeight)>();
+            var nonZero    = new List<(string name, float weight)>();
+            foreach (var item in _model.Items)
+            {
+                if (!IsUnkeyedInsertTarget(item)) continue;
+                float? bw = provider(item);
+                if (!bw.HasValue) return;
+                candidates.Add((item, bw.Value));
+                if (!Mathf.Approximately(bw.Value, 0f))
+                    nonZero.Add((item.Name, bw.Value));
+            }
+            if (candidates.Count == 0) return;
+
+            bool useZero = false;
+            if (nonZero.Count > 0)
+            {
+                const int maxPreview = 10;
+                int show = Mathf.Min(nonZero.Count, maxPreview);
+                var sb = new System.Text.StringBuilder();
+                string sep = DenEmoLoc.EnglishMode ? ", " : "、";
+                for (int i = 0; i < show; i++)
+                {
+                    if (i > 0) sb.Append(sep);
+                    sb.Append(nonZero[i].name).Append(" (").Append(nonZero[i].weight.ToString("0.#")).Append(')');
+                }
+                if (nonZero.Count > maxPreview)
+                    sb.Append(DenEmoLoc.Tf("dlg.timeline.defaultKeys.more", nonZero.Count - maxPreview));
+
+                int choice = EditorUtility.DisplayDialogComplex(
+                    DenEmoLoc.T("dlg.timeline.defaultKeys.title"),
+                    DenEmoLoc.Tf("dlg.timeline.defaultKeys.msg", nonZero.Count, sb.ToString()),
+                    DenEmoLoc.T("dlg.timeline.defaultKeys.useBase"),
+                    DenEmoLoc.T("dlg.cancel"),
+                    DenEmoLoc.T("dlg.timeline.defaultKeys.useZero"));
+                if (choice == 1) return; // キャンセル
+                useZero = choice == 2;
+            }
+
+            // 保留中レコードを確定（未記録調整は破棄通知）。これでトラックが増え得るため直前に条件4を再判定する
+            _mode.NotifyBeforeSeek();
+
+            var entries = new List<(string, float)>(candidates.Count);
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                var (item, baseWeight) = candidates[i];
+                if (_mode.ClipModel.TryGetTrack(item.Name, out _)) continue;
+                entries.Add((item.Name, useZero ? 0f : baseWeight));
+            }
+            if (entries.Count == 0) return;
+
+            _mode.Editor.RecordKeys(entries, 0f, _mode.CurrentInterp, undoLabel: "Add Default Keys (Unkeyed)");
+            _mode.Preview.SampleAt(_mode.ClipModel.CurrentTime);
+            RefreshStructure();
+            _window.Repaint();
+        }
+
         /// <summary>
         /// 指定時刻にある全トラックのキーを削除する（Undo は 1 スナップショット）。
         /// confirm=false はショートカット用（ダイアログを出さず Undo で戻す前提）。
@@ -1836,6 +1938,13 @@ namespace DenEmo.UI
             var m = _mode.ClipModel;
             menu.AddItem(new GUIContent(DenEmoLoc.Tf("ui.timeline.menu.insertAllN", CountInsertTargets())),
                 false, InsertKeysAtCurrentFrame);
+
+            int unkeyedCount = CountUnkeyedInsertTargets();
+            var unkeyedLabel = new GUIContent(DenEmoLoc.Tf("ui.timeline.menu.insertDefaultUnkeyedN", Mathf.Max(0, unkeyedCount)));
+            if (unkeyedCount > 0)
+                menu.AddItem(unkeyedLabel, false, InsertDefaultKeysForUnkeyed);
+            else
+                menu.AddDisabledItem(unkeyedLabel);
 
             var deleteLabel = new GUIContent(DenEmoLoc.T("ui.timeline.menu.deleteFrame"));
             if (m.HasAnyKeyframeAt(m.CurrentTime))

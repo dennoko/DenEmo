@@ -77,6 +77,9 @@ namespace DenEmo.UI
         /// <summary>ステータスバーへの通知先（DenEmoWindow が配線する）。</summary>
         public Action<string, int> StatusSink { get; set; }
 
+        /// <summary>Animation モード突入時の通常ウェイト（控えが無い／Play Mode 中は null）。DenEmoWindow が配線する。</summary>
+        public Func<ShapeKeyItem, float?> BaseWeightProvider { get; set; }
+
         // 再利用する描画コンテキストとトラック名セット
         private AnimationDrawContext _drawContext;
         private readonly HashSet<string> _trackNames = new HashSet<string>();

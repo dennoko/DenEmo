@@ -365,6 +365,18 @@ namespace DenEmo
             _model.SyncValuesFromMesh();
         }
 
+        /// <summary>Animation モード突入時の通常ウェイトを返す。控えが無い場合や Play Mode 中は null。</summary>
+        private float? GetAnimBaseWeight(ShapeKeyItem item)
+        {
+            if (item == null || EditorApplication.isPlayingOrWillChangePlaymode) return null;
+            if (_animEntryWeights == null) return null;
+            var smr = item.OwnerSmr ?? _model.TargetSkinnedMesh;
+            if (smr == null || !_animEntryWeights.TryGetValue(smr, out var weights) || weights == null)
+                return null;
+            if (item.Index < 0 || item.Index >= weights.Length) return null;
+            return weights[item.Index];
+        }
+
         // ─── Target mesh persistence (GlobalObjectId + SessionState fallback) ──
 
         private const string PrefMainTargetGid        = "DenEmo_LastTargetGlobalId";

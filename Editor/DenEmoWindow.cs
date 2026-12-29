@@ -203,7 +203,8 @@ namespace DenEmo
                 CaptureAnimEntryWeights();
                 _animModeUI.OnEnable(_model);
             }
-            _animModeUI.StatusSink = (msg, lvl) => SetStatus(msg, lvl);
+            _animModeUI.StatusSink         = (msg, lvl) => SetStatus(msg, lvl);
+            _animModeUI.BaseWeightProvider = GetAnimBaseWeight;
 
             _fxSetupUI.StatusSink = (msg, lvl) => SetStatus(msg, lvl);
             if (_currentMode == EditorMode.FxSetup)
@@ -1005,6 +1006,11 @@ namespace DenEmo
                     _model.SetTarget(bodyMesh);
                     RefreshListAndCache();
                     SaveTargetPrefs();
+                    if (_currentMode == EditorMode.Animation)
+                    {
+                        CaptureAnimEntryWeights();
+                        _animModeUI.OnEnable(_model);
+                    }
                 }
             }
         }

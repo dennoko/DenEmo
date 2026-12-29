@@ -54,11 +54,15 @@ namespace DenEmo.Core
         }
 
         /// <summary>複数シェイプのキーを 1 回の Undo 操作でまとめて記録する。</summary>
-        public void RecordKeys(IEnumerable<(string shapeName, float value)> entries, float time, InterpolationType interp)
+        public void RecordKeys(
+            IEnumerable<(string shapeName, float value)> entries,
+            float time,
+            InterpolationType interp,
+            string undoLabel = "Insert Keyframe (All)")
         {
             if (Clip == null) return;
 
-            Undo.RecordObject(Clip, "Insert Keyframe (All)");
+            Undo.RecordObject(Clip, undoLabel);
             float tol = _model.FrameTolerance;
             var bindings = new List<EditorCurveBinding>();
             var curves   = new List<AnimationCurve>();
