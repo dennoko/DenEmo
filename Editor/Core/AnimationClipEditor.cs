@@ -83,6 +83,42 @@ namespace DenEmo.Core
             }
         }
 
+        /// <summary>複数シェイプ・複数時刻のキー（複数フレームペースト等）を 1 回の Undo / バッチで記録する。</summary>
+        public void RecordKeysAtTimes(
+            IReadOnlyList<(string shapeName, float time, float value, InterpolationType interp)> entries,
+            string undoLabel = "Paste Keyframes")
+        {
+            if (Clip == null || entries == null || entries.Count == 0) return;
+
+            Undo.RecordObject(Clip, undoLabel);
+            float tol = _model.FrameTolerance;
+
+            var byShape = new Dictionary<string, (EditorCurveBinding binding, AnimationCurve curve)>(System.StringComparer.Ordinal);
+            var bindings = new List<EditorCurveBinding>();
+            var curves   = new List<AnimationCurve>();
+
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var (shapeName, time, value, interp) = entries[i];
+                if (!byShape.TryGetValue(shapeName, out var entry))
+                {
+                    var binding = MakeBinding(shapeName);
+                    var curve   = AnimationUtility.GetEditorCurve(Clip, binding) ?? new AnimationCurve();
+                    entry = (binding, curve);
+                    byShape[shapeName] = entry;
+                    bindings.Add(binding);
+                    curves.Add(curve);
+                }
+                WriteKey(entry.curve, time, value, interp, tol);
+            }
+
+            if (bindings.Count > 0)
+            {
+                SetEditorCurvesBatch(bindings, curves);
+                Commit();
+            }
+        }
+
         /// <summary>
         /// REC スロットルフラッシュ用: 保留中の複数シェイプを 1 回の SetEditorCurves コミットでまとめて記録する。
         /// キャッシュは全無効化（MarkDirty）せず該当トラックのみ増分更新するため、プレビューのサンプル対象マップ
@@ -136,23 +172,22 @@ namespace DenEmo.Core
         {
             if (Clip == null || originals.Count == 0) return;
 
-            var bindings = new List<EditorCurveBinding>(originals.Count);
-            var finals   = new List<AnimationCurve>(originals.Count);
+            var bindings    = new List<EditorCurveBinding>(originals.Count);
+            var origCurves  = new List<AnimationCurve>(originals.Count);
+            var finalCurves = new List<AnimationCurve>(originals.Count);
             foreach (var kv in originals)
             {
                 var binding = MakeBinding(kv.Key);
                 bindings.Add(binding);
-                finals.Add(AnimationUtility.GetEditorCurve(Clip, binding));
+                origCurves.Add(kv.Value);
+                finalCurves.Add(AnimationUtility.GetEditorCurve(Clip, binding));
             }
 
-            int i = 0;
-            foreach (var kv in originals)
-                AnimationUtility.SetEditorCurve(Clip, bindings[i++], kv.Value);
+            SetEditorCurvesBatch(bindings, origCurves);
 
             Undo.RecordObject(Clip, label);
 
-            for (i = 0; i < bindings.Count; i++)
-                AnimationUtility.SetEditorCurve(Clip, bindings[i], finals[i]);
+            SetEditorCurvesBatch(bindings, finalCurves);
 
             Commit();
         }
@@ -242,6 +277,35 @@ namespace DenEmo.Core
             return deleted;
         }
 
+        /// <summary>選択中のキー集合を 1 回の Undo / バッチで一括削除する。全キーが消えたトラックも削除する。</summary>
+        public void DeleteKeySelection(TimelineKeySelection selection)
+        {
+            if (Clip == null || selection == null || selection.IsEmpty) return;
+
+            float tol = _model.FrameTolerance;
+            Undo.RecordObject(Clip, "Delete Keyframes");
+            var bindings = new List<EditorCurveBinding>();
+            var curves   = new List<AnimationCurve>();
+
+            foreach (var kv in selection.ByShape)
+            {
+                if (!_model.TryGetTrack(kv.Key, out var track)) continue;
+                int removed = 0;
+                foreach (int frame in kv.Value)
+                    removed += AnimationClipModel.RemoveKeysInTolerance(track.Curve, _model.FrameToTime(frame), tol);
+
+                if (removed == 0) continue;
+                bindings.Add(track.Binding);
+                curves.Add(track.Curve.length > 0 ? track.Curve : null);
+            }
+
+            if (bindings.Count > 0)
+            {
+                SetEditorCurvesBatch(bindings, curves);
+                Commit();
+            }
+        }
+
         /// <summary>指定シェイプの全キー（トラックごと）を削除する。</summary>
         public void DeleteTrack(string shapeName)
         {
@@ -326,7 +390,8 @@ namespace DenEmo.Core
                 }
                 var k = track.Curve[keyIndex];   // インデクサは配列全体をコピーしない
                 k.time = newTime;
-                track.Curve.MoveKey(keyIndex, k);
+                int movedIdx = track.Curve.MoveKey(keyIndex, k);
+                RefreshNeighborTangents(track.Curve, movedIdx);
                 bindings.Add(track.Binding);
                 curves.Add(track.Curve);
                 updates.Add((track.ShapeName, track.Curve));
@@ -340,6 +405,209 @@ namespace DenEmo.Core
 
             return reached;
         }
+
+        /// <summary>
+        /// 選択中の複数キーを deltaFrames だけ剛体移動する（Undo は呼び出し側がジェスチャ単位で確定する）。
+        /// 選択集合内のキー同士は互いにブロックせず、非選択の静止キーと [0, TotalFrames] の境界で停止する。
+        /// 実際に移動したフレーム数を返す。要求どおり動けなかった場合は blockingFrame に衝突元のフレームを返す。
+        /// </summary>
+        public int MoveKeySelection(TimelineKeySelection selection, int deltaFrames, out int blockingFrame)
+        {
+            blockingFrame = -1;
+            if (Clip == null || selection == null || selection.IsEmpty || deltaFrames == 0)
+                return 0;
+
+            float fps = _model.FPS > 0f ? _model.FPS : 60f;
+            int totalFrames = _model.TotalFrames;
+            int dir = deltaFrames > 0 ? 1 : -1;
+
+            int allowedDelta = deltaFrames;
+            int candidateBlock = -1;
+            var movingTracks = new List<(AnimationTrack track, HashSet<int> movingFrames)>();
+
+            foreach (var kv in selection.ByShape)
+            {
+                if (kv.Value.Count == 0) continue;
+                if (!_model.TryGetTrack(kv.Key, out var track)) continue;
+
+                var movingSet = kv.Value;
+                var times = track.KeyTimes;
+                bool hasAny = false;
+
+                // このトラック上の移動対象フレーム M と静止フレーム S を走査し、最も厳しい移動上限を求める
+                for (int i = 0; i < times.Length; i++)
+                {
+                    int f = Mathf.RoundToInt(times[i] * fps);
+                    if (!movingSet.Contains(f)) continue;
+                    hasAny = true;
+
+                    // 1. クリップ範囲 [0, totalFrames] による制約
+                    if (dir > 0)
+                    {
+                        int bound = totalFrames - f;
+                        if (bound < allowedDelta)
+                        {
+                            allowedDelta = bound;
+                            candidateBlock = -1; // クリップ端での停止はキー衝突ハイライトを出さない
+                        }
+                    }
+                    else
+                    {
+                        int bound = -f;
+                        if (bound > allowedDelta)
+                        {
+                            allowedDelta = bound;
+                            candidateBlock = -1;
+                        }
+                    }
+
+                    // 2. 進行方向にある最も近い非選択（静止）キー S による制約
+                    if (dir > 0)
+                    {
+                        for (int j = i + 1; j < times.Length; j++)
+                        {
+                            int s = Mathf.RoundToInt(times[j] * fps);
+                            if (s == f || movingSet.Contains(s)) continue;
+                            int limit = (s - 1) - f;
+                            if (limit < allowedDelta)
+                            {
+                                allowedDelta = limit;
+                                candidateBlock = s;
+                            }
+                            break; // times は昇順なので最初の静止キーが最寄り
+                        }
+                    }
+                    else
+                    {
+                        for (int j = i - 1; j >= 0; j--)
+                        {
+                            int s = Mathf.RoundToInt(times[j] * fps);
+                            if (s == f || movingSet.Contains(s)) continue;
+                            int limit = (s + 1) - f;
+                            if (limit > allowedDelta)
+                            {
+                                allowedDelta = limit;
+                                candidateBlock = s;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if (hasAny) movingTracks.Add((track, movingSet));
+            }
+
+            // クリップ短縮時に TotalFrames を超えて残ったキーがあっても逆方向へ動かないよう [0, deltaFrames] にクランプ
+            if (dir > 0) allowedDelta = Mathf.Clamp(allowedDelta, 0, deltaFrames);
+            else         allowedDelta = Mathf.Clamp(allowedDelta, deltaFrames, 0);
+
+            if (allowedDelta != deltaFrames)
+                blockingFrame = candidateBlock;
+
+            if (movingTracks.Count == 0 || allowedDelta == 0)
+                return 0;
+
+            var bindings = new List<EditorCurveBinding>(movingTracks.Count);
+            var curves   = new List<AnimationCurve>(movingTracks.Count);
+            var updates  = new List<(string, AnimationCurve)>(movingTracks.Count);
+            var movedIndices = new List<int>();
+
+            foreach (var (track, movingSet) in movingTracks)
+            {
+                var curve = track.Curve;
+
+                // 同一フレーム内のサブフレーム重複キーを先に除去（後ろから走査してインデックスずれを回避）
+                int prevFrame = int.MinValue;
+                for (int i = curve.length - 1; i >= 0; i--)
+                {
+                    int f = Mathf.RoundToInt(curve[i].time * fps);
+                    if (movingSet.Contains(f))
+                    {
+                        if (f == prevFrame) curve.RemoveKey(i);
+                        else                prevFrame = f;
+                    }
+                    else
+                    {
+                        prevFrame = int.MinValue;
+                    }
+                }
+
+                movedIndices.Clear();
+                if (dir > 0)
+                {
+                    // 右移動は後ろから前へ MoveKey する
+                    for (int i = curve.length - 1; i >= 0; i--)
+                    {
+                        int f = Mathf.RoundToInt(curve[i].time * fps);
+                        if (!movingSet.Contains(f)) continue;
+                        var k = curve[i];
+                        k.time = (f + allowedDelta) / fps;
+                        int newIdx = curve.MoveKey(i, k);
+                        movedIndices.Add(newIdx);
+                    }
+                }
+                else
+                {
+                    // 左移動は前から後ろへ MoveKey する
+                    for (int i = 0; i < curve.length; i++)
+                    {
+                        int f = Mathf.RoundToInt(curve[i].time * fps);
+                        if (!movingSet.Contains(f)) continue;
+                        var k = curve[i];
+                        k.time = (f + allowedDelta) / fps;
+                        int newIdx = curve.MoveKey(i, k);
+                        movedIndices.Add(newIdx);
+                    }
+                }
+
+                for (int m = 0; m < movedIndices.Count; m++)
+                    RefreshNeighborTangents(curve, movedIndices[m]);
+
+                bindings.Add(track.Binding);
+                curves.Add(curve);
+                updates.Add((track.ShapeName, curve));
+            }
+
+            SetEditorCurvesBatch(bindings, curves);
+            EditorUtility.SetDirty(Clip);
+            if (!_model.UpdateTrackCurvesBatch(updates))
+                _model.MarkDirty();
+
+            return allowedDelta;
+        }
+
+        /// <summary>
+        /// キー移動後に Linear / ClampedAuto の接線が古い時刻の傾きのまま残らないよう、
+        /// 移動したキーと両隣の自動接線モードを再適用する（Free の接線と Broken 状態は変えない）。
+        /// </summary>
+        private static void RefreshNeighborTangents(AnimationCurve curve, int centerIndex)
+        {
+            if (curve == null || centerIndex < 0) return;
+            int len = curve.length;
+            if (len < 2) return; // 単独キー（WD OFF の固定キー等）は傾きを持たない
+            int from = Mathf.Max(0, centerIndex - 1);
+            int to   = Mathf.Min(len - 1, centerIndex + 1);
+            for (int i = from; i <= to; i++)
+            {
+                var lm = AnimationUtility.GetKeyLeftTangentMode(curve, i);
+                var rm = AnimationUtility.GetKeyRightTangentMode(curve, i);
+                bool refreshLeft  = IsAutoComputedTangent(lm);
+                bool refreshRight = IsAutoComputedTangent(rm);
+                if (!refreshLeft && !refreshRight) continue;
+
+                // SetKey*TangentMode はキーを Broken にするため、元の状態を控えて戻す
+                bool broken = AnimationUtility.GetKeyBroken(curve, i);
+                if (refreshLeft)  AnimationUtility.SetKeyLeftTangentMode(curve, i, lm);
+                if (refreshRight) AnimationUtility.SetKeyRightTangentMode(curve, i, rm);
+                if (AnimationUtility.GetKeyBroken(curve, i) != broken)
+                    AnimationUtility.SetKeyBroken(curve, i, broken);
+            }
+        }
+
+        private static bool IsAutoComputedTangent(AnimationUtility.TangentMode mode)
+            => mode == AnimationUtility.TangentMode.Linear
+            || mode == AnimationUtility.TangentMode.Auto
+            || mode == AnimationUtility.TangentMode.ClampedAuto;
 
         // ─── Interpolation ───────────────────────────────────────────────────
 
@@ -361,6 +629,49 @@ namespace DenEmo.Core
             }
             AnimationUtility.SetEditorCurve(Clip, track.Binding, track.Curve);
             CommitTrack(shapeName, track.Curve);
+        }
+
+        /// <summary>選択中のキー集合の補間タイプを 1 回の Undo / バッチで一括変更する。</summary>
+        public void SetKeysInterpolation(TimelineKeySelection selection, InterpolationType interp)
+        {
+            if (Clip == null || selection == null || selection.IsEmpty) return;
+
+            float tol = _model.FrameTolerance;
+            Undo.RecordObject(Clip, "Change Interpolation");
+            var bindings = new List<EditorCurveBinding>();
+            var curves   = new List<AnimationCurve>();
+            var updates  = new List<(string, AnimationCurve)>();
+
+            foreach (var kv in selection.ByShape)
+            {
+                if (!_model.TryGetTrack(kv.Key, out var track)) continue;
+                bool touched = false;
+                int keyCount = track.Curve.length;
+                foreach (int frame in kv.Value)
+                {
+                    float time = _model.FrameToTime(frame);
+                    for (int i = 0; i < keyCount; i++)
+                    {
+                        if (Mathf.Abs(track.Curve[i].time - time) <= tol)
+                        {
+                            ApplyTangentMode(track.Curve, i, interp);
+                            touched = true;
+                        }
+                    }
+                }
+                if (!touched) continue;
+                bindings.Add(track.Binding);
+                curves.Add(track.Curve);
+                updates.Add((track.ShapeName, track.Curve));
+            }
+
+            if (bindings.Count > 0)
+            {
+                SetEditorCurvesBatch(bindings, curves);
+                EditorUtility.SetDirty(Clip);
+                if (!_model.UpdateTrackCurvesBatch(updates))
+                    _model.MarkDirty();
+            }
         }
 
         /// <summary>全トラックの全キーの補間タイプを一括変更する。</summary>

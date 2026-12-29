@@ -18,7 +18,7 @@ namespace DenEmo.UI
     ///    （Painter2D）で描画し、色は USS 変数（CustomStyleProperty）から解決する
     ///  - キーフレームのドラッグ・シーク・ズームは PointerEvent + ポインタキャプチャ
     /// </summary>
-    public class TimelineUITKView
+    public partial class TimelineUITKView
     {
         // ─── Layout constants（IMGUI 版と揃える） ────────────────────────────
         private const float RULER_HEIGHT     = 38f;
@@ -56,7 +56,6 @@ namespace DenEmo.UI
         private float  _dragStartX;
         private int    _dragFrame = -1;
         private string _dragShape;
-        private bool   _dragUndoRecorded;
         private int    _blockFlashFrame = -1;
         private double _blockFlashUntil;
 
@@ -67,13 +66,15 @@ namespace DenEmo.UI
         private float  _lastCurrentTime  = -1f;
         private bool   _active; // このタブが表示中か（Tick の無駄打ち防止）
 
-        // ─── Clipboard（1 フレーム分） ───────────────────────────────────────
-        private struct KeyClip { public string Shape; public float Value; public InterpolationType Interp; }
+        // ─── Clipboard（1 フレームまたは複数フレームの相対コピー） ────────────
+        private struct KeyClip { public string Shape; public float Value; public InterpolationType Interp; public int RelativeFrame; }
         private readonly List<KeyClip> _clipboard = new List<KeyClip>();
+        private bool _clipboardMultiFrame;
 
         // ─── Elements ─────────────────────────────────────────────────────────
         private VisualElement _root;
         private Label         _titleLabel;
+        private Label         _selectionBadge;
         private ObjectField   _clipField;
         private Label         _noClipLabel;
         private VisualElement _body;
@@ -138,12 +139,14 @@ namespace DenEmo.UI
         private static readonly CustomStyleProperty<Color> TextSecondaryProp = new CustomStyleProperty<Color>("--dennoko-text-secondary");
         private static readonly CustomStyleProperty<Color> Surface2Prop = new CustomStyleProperty<Color>("--dennoko-surface-2");
         private static readonly CustomStyleProperty<Color> WarningProp = new CustomStyleProperty<Color>("--dennoko-semantic-warning");
+        private static readonly CustomStyleProperty<Color> SelectionBorderProp = new CustomStyleProperty<Color>("--dennoko-selection-border");
 
-        private Color _cOutline    = new Color(0.23f, 0.23f, 0.23f);
-        private Color _cTextPrim   = Color.white;
-        private Color _cTextSecond = new Color(0.8f, 0.8f, 0.8f);
-        private Color _cSurface2   = new Color(0.17f, 0.17f, 0.17f);
-        private Color _cWarning    = new Color(1f, 0.72f, 0.3f);
+        private Color _cOutline         = new Color(0.23f, 0.23f, 0.23f);
+        private Color _cTextPrim        = Color.white;
+        private Color _cTextSecond      = new Color(0.8f, 0.8f, 0.8f);
+        private Color _cSurface2        = new Color(0.17f, 0.17f, 0.17f);
+        private Color _cWarning         = new Color(1f, 0.72f, 0.3f);
+        private Color _cSelectionBorder = new Color(0.39f, 0.71f, 0.96f);
         private static readonly Color ScrubberWhite = new Color(1f, 1f, 1f, 0.85f);
         private static readonly Color CurrentLine   = new Color(1f, 1f, 1f, 0.4f);
 
@@ -184,6 +187,11 @@ namespace DenEmo.UI
             _titleLabel.AddToClassList("dennoko-section-title");
             _titleLabel.AddToClassList("dennoko-card-header__title");
             headerRow.Add(_titleLabel);
+
+            _selectionBadge = new Label();
+            _selectionBadge.AddToClassList("dennoko-tl-selection-badge");
+            _selectionBadge.style.display = DisplayStyle.None;
+            headerRow.Add(_selectionBadge);
 
             _detachButton = new Button(OnDetachAttach);
             // 記号だと意味が伝わりにくいため文字ボタンにする（リストカードのスナップショットと同じ見出しの文字ボタン）
@@ -232,8 +240,18 @@ namespace DenEmo.UI
             BuildTimelineArea();
 
             _root.RegisterCallback<CustomStyleResolvedEvent>(OnCustomStyleResolved);
-            _root.RegisterCallback<AttachToPanelEvent>(evt => HookShortcuts(evt.destinationPanel));
-            _root.RegisterCallback<DetachFromPanelEvent>(_ => UnhookShortcuts());
+            _root.RegisterCallback<AttachToPanelEvent>(evt =>
+            {
+                HookShortcuts(evt.destinationPanel);
+                HookUndoForSelection();
+            });
+            _root.RegisterCallback<DetachFromPanelEvent>(_ =>
+            {
+                FinishKeyDrag(commitUndo: true);
+                CancelMarquee();
+                UnhookShortcuts();
+                UnhookUndoForSelection();
+            });
             // 現在時刻・再生の追従（表示中のみ）
             _root.schedule.Execute(Tick).Every(33);
 
@@ -346,6 +364,7 @@ namespace DenEmo.UI
             {
                 if (evt.newValue > 0f && !Mathf.Approximately(evt.newValue, _mode.ClipModel.FPS))
                 {
+                    ClearSelection();
                     _mode.Editor.SetFrameRate(evt.newValue);
                     RefreshStructure();
                 }
@@ -472,6 +491,7 @@ namespace DenEmo.UI
             _trackVirtualContainer = new VisualElement();
             _trackVirtualContainer.AddToClassList("dennoko-tl-virtual-host");
             _tracksScroll.Add(_trackVirtualContainer);
+            BuildMarqueeSupport();
 
             if (_isSeparateWindow)
             {
@@ -599,6 +619,7 @@ namespace DenEmo.UI
             _btnEnd.tooltip       = DenEmoLoc.T("ui.timeline.goEnd.tip");
             foreach (var w in _actionKeys)
                 w.Handle.tooltip = DenEmoLoc.T("ui.timeline.moveFrame.tip");
+            UpdateSelectionBadge();
         }
 
         // ─── State refresh ────────────────────────────────────────────────────
@@ -608,7 +629,14 @@ namespace DenEmo.UI
         {
             if (_root == null) return;
 
+            bool clipChanged = !ReferenceEquals(_lastClip, _mode.ClipModel.Clip);
             _lastClip = _mode.ClipModel.Clip;
+            if (clipChanged)
+            {
+                FinishKeyDrag(commitUndo: false);
+                CancelMarquee();
+                ClearSelection();
+            }
             if (_clipField != null && !ReferenceEquals(_clipField.value, _mode.ClipModel.Clip))
                 _clipField.SetValueWithoutNotify(_mode.ClipModel.Clip);
 
@@ -618,15 +646,15 @@ namespace DenEmo.UI
             if (!hasClip) return;
 
             RebuildTrackRows();
+            SanitizeSelection();
             RefreshValues();
             MarkAllDirty();
         }
 
         private void RebuildTrackRows()
         {
-            _draggingKey  = false;
-            _dragKeyMoved = false;
-            _dragShape    = null;
+            FinishKeyDrag(commitUndo: false);
+            CancelMarquee();
 
             var tracks = _mode.ClipModel.Tracks;
             int count  = tracks.Count;
@@ -848,7 +876,17 @@ namespace DenEmo.UI
         {
             if (_active == active) return;
             _active = active;
-            if (active) RefreshStructure();
+            if (active)
+            {
+                RefreshStructure();
+            }
+            else
+            {
+                // 非表示の間に別ウィンドウ側で編集されると選択が別のキーを指し得るため、持ち越さない
+                FinishKeyDrag(commitUndo: true);
+                CancelMarquee();
+                ClearSelection();
+            }
         }
 
         // 別窓化（埋め込み時）/ 結合（別ウィンドウ時）
@@ -875,11 +913,13 @@ namespace DenEmo.UI
             if (m.Revision != _lastRevision)
             {
                 RebuildTrackRows();
+                SanitizeSelection();
                 MarkAllDirty();
             }
             else if (m.CurveVersion != _lastCurveVersion)
             {
                 _lastCurveVersion = m.CurveVersion;
+                SanitizeSelection();
                 MarkTimeDirty();
                 LayoutActionRow();
             }
@@ -1096,14 +1136,25 @@ namespace DenEmo.UI
                 if (bx >= 0 && bx <= w) Line(p, bx, 0, bx, h, _cWarning, 2f);
             }
 
-            // キーフレームダイヤ
+            // キーフレームダイヤ（トラック単位で 1 回だけ選択集合を引く）
             float tol = m.FrameTolerance;
+            bool hasSel = _selectedKeys.TryGetFrames(track.ShapeName, out var selFrames);
             foreach (float kt in track.KeyTimes)
             {
                 float kx = TimeToX(kt, w);
-                if (kx < -DIAMOND_SIZE || kx > w + DIAMOND_SIZE) continue;
-                bool current = Mathf.Abs(kt - m.CurrentTime) <= tol;
-                Diamond(p, kx, cy, DIAMOND_SIZE + (current ? 1f : 0f), current ? _cTextPrim : _cTextSecond);
+                if (kx < -DIAMOND_SIZE - 2f || kx > w + DIAMOND_SIZE + 2f) continue;
+                bool current  = Mathf.Abs(kt - m.CurrentTime) <= tol;
+                bool selected = hasSel && selFrames.Contains(m.TimeToFrame(kt));
+                if (selected)
+                {
+                    Diamond(p, kx, cy, DIAMOND_SIZE + 1.5f, _cSelectionBorder);
+                    if (current)
+                        Diamond(p, kx, cy, DIAMOND_SIZE - 1.5f, _cTextPrim);
+                }
+                else
+                {
+                    Diamond(p, kx, cy, DIAMOND_SIZE + (current ? 1f : 0f), current ? _cTextPrim : _cTextSecond);
+                }
             }
         }
 
@@ -1181,6 +1232,8 @@ namespace DenEmo.UI
             lane.RegisterCallback<PointerDownEvent>(evt =>
             {
                 if (evt.button != 0) return;
+                if (!_selectedKeys.IsEmpty || _selectionAnchor.HasValue)
+                    ClearSelection();
                 _draggingScrubber = true;
                 lane.CapturePointer(evt.pointerId);
                 SeekFromX(evt.localPosition.x, lane.contentRect.width);
@@ -1335,59 +1388,107 @@ namespace DenEmo.UI
                     return;
                 }
                 if (evt.button != 0 || hit < 0) return;
+
                 float kt = track.KeyTimes[hit];
-                _draggingKey = true;
-                _dragKeyMoved = false;
-                _dragStartX = evt.localPosition.x;
-                _dragFrame = m.TimeToFrame(kt);
-                _dragShape = track.ShapeName;
-                _dragUndoRecorded = false;
+                int clickedFrame = m.TimeToFrame(kt);
+                bool ctrl  = evt.ctrlKey || evt.commandKey;
+                bool shift = evt.shiftKey;
+
+                if (ctrl)
+                {
+                    HandleKeyCtrlClick(track.ShapeName, clickedFrame);
+                    evt.StopPropagation();
+                    return;
+                }
+                if (shift)
+                {
+                    HandleKeyShiftClick(track.ShapeName, clickedFrame);
+                    evt.StopPropagation();
+                    return;
+                }
+
+                bool alreadySelected = _selectedKeys.Contains(track.ShapeName, clickedFrame);
+                _draggingKey            = true;
+                _dragKeyMoved           = false;
+                _dragMovedAny           = false;
+                _dragStartX             = evt.localPosition.x;
+                _dragFrame              = clickedFrame;
+                _dragShape              = track.ShapeName;
+                _dragClickedSelectedKey = alreadySelected;
+                _dragMode               = alreadySelected ? KeyDragMode.Selection : KeyDragMode.SingleKey;
+                _dragCaptureElement     = lane;
+                _dragCapturePointerId   = evt.pointerId;
+                _dragOriginals.Clear();
                 lane.CapturePointer(evt.pointerId);
-                // seekOnDown
-                _mode.Playback.Stop();
-                m.CurrentTime = kt;
-                _mode.Preview.SampleAt(kt);
-                RefreshValues();
-                MarkTimeDirty();
-                _window.Repaint();
+
+                if (!alreadySelected)
+                {
+                    // 未選択キーの単クリック: 選択を全解除し起点のみ記録してシーク（1件選択にはしない）
+                    if (!_selectedKeys.IsEmpty) ClearSelection();
+                    _selectionAnchor = (track.ShapeName, clickedFrame);
+                    _mode.Playback.Stop();
+                    m.CurrentTime = kt;
+                    _mode.Preview.SampleAt(kt);
+                    RefreshValues();
+                    MarkTimeDirty();
+                    _window.Repaint();
+                }
                 evt.StopPropagation();
             });
             lane.RegisterCallback<PointerMoveEvent>(evt =>
             {
                 var track = widget.BoundTrack;
                 if (track == null) return;
-                if (!_draggingKey || _dragShape != track.ShapeName) { UpdateHoverTip(lane, track, evt.localPosition.x); return; }
+                bool isThisDrag = _draggingKey
+                    && (_dragMode == KeyDragMode.SingleKey || _dragMode == KeyDragMode.Selection)
+                    && _dragShape == track.ShapeName;
+                if (!isThisDrag) { UpdateHoverTip(lane, track, evt.localPosition.x); return; }
                 if ((evt.pressedButtons & 1) == 0)
                 {
-                    EndKeyDrag(lane, evt.pointerId);
+                    FinishKeyDrag(commitUndo: true);
                     return;
                 }
                 if (!_dragKeyMoved)
                 {
                     if (Mathf.Abs(evt.localPosition.x - _dragStartX) < KEY_DRAG_THRESHOLD_PX) return;
                     _dragKeyMoved = true;
+                    CaptureDragOriginals();
                 }
-                MoveDraggedKeys(evt.localPosition.x, lane.contentRect.width, track.ShapeName);
+                MoveDraggedKeys(evt.localPosition.x, lane.contentRect.width);
                 evt.StopPropagation();
             });
             lane.RegisterCallback<PointerUpEvent>(evt =>
             {
                 if (!_draggingKey) return;
-                EndKeyDrag(lane, evt.pointerId);
+                bool clickedSelWithoutMove = _dragClickedSelectedKey && !_dragKeyMoved;
+                string clickedShape = _dragShape;
+                int    clickedFrame = _dragFrame;
+                FinishKeyDrag(commitUndo: true);
+
+                // 選択済みキーをドラッグせず離した場合は選択を解除してそのキーを起点・シークする
+                if (clickedSelWithoutMove && !string.IsNullOrEmpty(clickedShape))
+                {
+                    ClearSelection();
+                    _selectionAnchor = (clickedShape, clickedFrame);
+                    var m = _mode.ClipModel;
+                    _mode.Playback.Stop();
+                    m.CurrentTime = m.FrameToTime(clickedFrame);
+                    _mode.Preview.SampleAt(m.CurrentTime);
+                    RefreshValues();
+                    MarkTimeDirty();
+                    _window.Repaint();
+                }
                 evt.StopPropagation();
             });
             lane.RegisterCallback<PointerCancelEvent>(evt =>
             {
                 if (!_draggingKey) return;
-                EndKeyDrag(lane, evt.pointerId);
+                FinishKeyDrag(commitUndo: true);
             });
             lane.RegisterCallback<PointerCaptureOutEvent>(_ =>
             {
-                var track = widget.BoundTrack;
-                if (!_draggingKey || track == null || _dragShape != track.ShapeName) return;
-                _draggingKey = false;
-                _dragKeyMoved = false;
-                _dragShape = null;
+                if (!_draggingKey || _dragCaptureElement != lane) return;
+                FinishKeyDrag(commitUndo: true);
             });
             lane.RegisterCallback<WheelEvent>(evt =>
             {
@@ -1398,42 +1499,66 @@ namespace DenEmo.UI
             });
         }
 
-        private void EndKeyDrag(VisualElement element, int pointerId)
-        {
-            _draggingKey = false;
-            _dragKeyMoved = false;
-            _dragShape = null;
-            if (element != null && element.HasPointerCapture(pointerId))
-                element.ReleasePointer(pointerId);
-        }
-
         /// <summary>
-        /// ドラッグ中のキーをレーン内 X 座標が指すフレームへ移動する。
-        /// shapeName = null でそのフレームの全トラックのキーをまとめて移動する。
-        /// Undo スナップショットはジェスチャ内で 1 回だけ取る（recordUndo: !_dragUndoRecorded）。
+        /// ドラッグ中のキー（単一キー／↔ 1フレーム／複数選択）をレーン内 X 座標が指すフレームへ移動する。
+        /// 移動中は Undo を記録せず、FinishKeyDrag にてジェスチャ全体を 1 つの Undo として確定する。
         /// </summary>
-        private void MoveDraggedKeys(float localX, float laneW, string shapeName)
+        private void MoveDraggedKeys(float localX, float laneW)
         {
             var m = _mode.ClipModel;
             float t = XToTime(localX, laneW);
             int targetFrame = Mathf.RoundToInt(Mathf.Clamp(t * m.FPS, 0f, m.TotalFrames));
-            if (targetFrame == _dragFrame) return;
+            int delta = targetFrame - _dragFrame;
+            if (delta == 0) return;
 
-            int reached = _mode.Editor.MoveKeys(_dragFrame, targetFrame, shapeName, recordUndo: !_dragUndoRecorded);
-            if (reached != _dragFrame)
+            CaptureDragOriginals();
+
+            if (_dragMode == KeyDragMode.Selection)
             {
-                _dragUndoRecorded = true;
-                _dragFrame = reached;
-                m.CurrentTime = m.FrameToTime(reached);
-                _mode.Preview.SampleAt(m.CurrentTime);
-                _window.Repaint();
+                int moved = _mode.Editor.MoveKeySelection(_selectedKeys, delta, out int blockFrame);
+                if (moved != 0)
+                {
+                    _dragMovedAny = true;
+                    _dragFrame += moved;
+                    _selectedKeys.ShiftFrames(moved);
+                    if (_selectionAnchor.HasValue)
+                        _selectionAnchor = (_selectionAnchor.Value.shapeName, _selectionAnchor.Value.frame + moved);
+                    if (_actionAnchorFrame >= 0)
+                        _actionAnchorFrame += moved;
+                    m.CurrentTime = m.FrameToTime(_dragFrame);
+                    _mode.Preview.SampleAt(m.CurrentTime);
+                    _window.Repaint();
+                }
+                if (moved != delta && blockFrame >= 0)
+                {
+                    _blockFlashFrame = blockFrame;
+                    _blockFlashUntil = EditorApplication.timeSinceStartup + 0.4;
+                }
             }
-            if (reached != targetFrame)
+            else
             {
-                // 他キーにブロックされた: 停止位置の隣にあるブロック元キーを一瞬ハイライトする
-                _blockFlashFrame = reached + (targetFrame > reached ? 1 : -1);
-                _blockFlashUntil = EditorApplication.timeSinceStartup + 0.4;
+                string targetShape = _dragMode == KeyDragMode.SingleKey ? _dragShape : null;
+                int reached = _mode.Editor.MoveKeys(_dragFrame, targetFrame, targetShape, recordUndo: false);
+                if (reached != _dragFrame)
+                {
+                    _dragMovedAny = true;
+                    _dragFrame = reached;
+                    if (targetShape != null && _selectionAnchor.HasValue && _selectionAnchor.Value.shapeName == targetShape)
+                        _selectionAnchor = (targetShape, reached);
+                    if (targetShape == null)
+                        _actionAnchorFrame = reached;
+                    m.CurrentTime = m.FrameToTime(reached);
+                    _mode.Preview.SampleAt(m.CurrentTime);
+                    _window.Repaint();
+                }
+                if (reached != targetFrame)
+                {
+                    // 他キーにブロックされた: 停止位置の隣にあるブロック元キーを一瞬ハイライトする
+                    _blockFlashFrame = reached + (targetFrame > reached ? 1 : -1);
+                    _blockFlashUntil = EditorApplication.timeSinceStartup + 0.4;
+                }
             }
+
             RefreshValues();
             MarkTimeDirty();
             LayoutActionRow();
@@ -1624,6 +1749,7 @@ namespace DenEmo.UI
                 widget.Time = kTime;
                 widget.Handle.style.display = DisplayStyle.Flex;
                 widget.Handle.style.left = kx - ACTION_KEY_WIDTH * 0.5f;
+                widget.Handle.EnableInClassList("dennoko-tl-action-handle--selected", IsFrameFullySelected(frame));
             }
             HideExtraActionKeys(used);
         }
@@ -1648,50 +1774,85 @@ namespace DenEmo.UI
                 _actionKeys[i].Handle.style.display = DisplayStyle.None;
         }
 
-        /// <summary>↔ ハンドル: そのフレームにある全トラックのキーをまとめて移動する（shapeName = null）。</summary>
+        /// <summary>↔ ハンドル: 通常ドラッグでフレーム全体移動、Ctrl/Shift で複数フレーム選択、選択済みハンドルドラッグで選択全体移動。</summary>
         private void RegisterFrameDrag(ActionKeyWidget widget)
         {
             var handle = widget.Handle;
             handle.RegisterCallback<PointerDownEvent>(evt =>
             {
                 if (evt.button != 0) return;
-                _draggingKey = true;
-                _dragKeyMoved = true;
-                _dragFrame = _mode.ClipModel.TimeToFrame(widget.Time);
-                _dragShape = null;
-                _dragUndoRecorded = false;
+                int frame = _mode.ClipModel.TimeToFrame(widget.Time);
+                bool ctrl  = evt.ctrlKey || evt.commandKey;
+                bool shift = evt.shiftKey;
+
+                if (ctrl)
+                {
+                    HandleActionCtrlClick(frame);
+                    evt.StopPropagation();
+                    return;
+                }
+                if (shift)
+                {
+                    HandleActionShiftClick(frame);
+                    evt.StopPropagation();
+                    return;
+                }
+
+                bool fullSelected = IsFrameFullySelected(frame);
+                if (!fullSelected) ClearSelection();
+                _actionAnchorFrame = frame; // 次の Shift+クリックの起点
+                _draggingKey          = true;
+                _dragKeyMoved         = true;
+                _dragMovedAny         = false;
+                _dragStartX           = evt.position.x;
+                _dragFrame            = frame;
+                _dragShape            = null;
+                _dragMode             = fullSelected ? KeyDragMode.Selection : KeyDragMode.SingleFrame;
+                _dragCaptureElement   = handle;
+                _dragCapturePointerId = evt.pointerId;
+                _dragOriginals.Clear();
                 handle.CapturePointer(evt.pointerId);
                 evt.StopPropagation();
             });
             handle.RegisterCallback<PointerMoveEvent>(evt =>
             {
-                if (!_draggingKey || _dragShape != null) return;
+                if (!_draggingKey || _dragCaptureElement != handle) return;
                 if ((evt.pressedButtons & 1) == 0)
                 {
-                    EndKeyDrag(handle, evt.pointerId);
+                    FinishKeyDrag(commitUndo: true);
                     return;
                 }
                 float w = _actionLane.contentRect.width;
                 float x = _actionLane.WorldToLocal(new Vector2(evt.position.x, evt.position.y)).x;
-                MoveDraggedKeys(x, w, null);
+                MoveDraggedKeys(x, w);
                 evt.StopPropagation();
             });
             handle.RegisterCallback<PointerUpEvent>(evt =>
             {
-                if (!_draggingKey) return;
-                EndKeyDrag(handle, evt.pointerId);
+                if (!_draggingKey || _dragCaptureElement != handle) return;
+                bool clickedSelWithoutMove = _dragMode == KeyDragMode.Selection && !_dragMovedAny
+                    && Mathf.Abs(evt.position.x - _dragStartX) < KEY_DRAG_THRESHOLD_PX; // 他キーに阻まれただけなら選択を残す
+                int  clickedFrame          = _dragFrame;
+                FinishKeyDrag(commitUndo: true);
+                // 選択済みハンドルを動かさずに離した場合は、◆ と同じく選択を解除して起点だけ残す
+                if (clickedSelWithoutMove)
+                {
+                    ClearSelection();
+                    _actionAnchorFrame = clickedFrame;
+                    MarkTimeDirty();
+                    _window.Repaint();
+                }
                 evt.StopPropagation();
             });
             handle.RegisterCallback<PointerCancelEvent>(evt =>
             {
-                if (!_draggingKey) return;
-                EndKeyDrag(handle, evt.pointerId);
+                if (!_draggingKey || _dragCaptureElement != handle) return;
+                FinishKeyDrag(commitUndo: true);
             });
             handle.RegisterCallback<PointerCaptureOutEvent>(_ =>
             {
-                if (!_draggingKey || _dragShape != null) return;
-                _draggingKey = false;
-                _dragKeyMoved = false;
+                if (!_draggingKey || _dragCaptureElement != handle) return;
+                FinishKeyDrag(commitUndo: true);
             });
         }
 
@@ -1853,21 +2014,76 @@ namespace DenEmo.UI
             _window.Repaint();
         }
 
+        private void DeleteSelectedKeys()
+        {
+            if (_selectedKeys.IsEmpty) return;
+            _mode.Editor.DeleteKeySelection(_selectedKeys);
+            ClearSelection();
+            _mode.Preview.SampleAt(_mode.ClipModel.CurrentTime);
+            RefreshStructure();
+            _window.Repaint();
+        }
+
         // ─── Clipboard / context menus ────────────────────────────────────────
 
         private void CopyFrame(float time)
         {
             var m = _mode.ClipModel;
             _clipboard.Clear();
+            _clipboardMultiFrame = false;
             foreach (var track in m.Tracks)
             {
-                if (AnimationClipModel.FindKeyIndex(track.Curve, time, m.FrameTolerance) < 0) continue;
+                int idx = AnimationClipModel.FindKeyIndex(track.Curve, time, m.FrameTolerance);
+                if (idx < 0) continue;
                 _clipboard.Add(new KeyClip
                 {
-                    Shape = track.ShapeName,
-                    Value = track.Curve.Evaluate(time),
-                    Interp = m.GetKeyInterpolation(track.ShapeName, time),
+                    Shape         = track.ShapeName,
+                    // Evaluate だと、キー時刻の僅かな誤差で Step キーの直前の値を拾うことがある
+                    Value         = track.Curve[idx].value,
+                    Interp        = m.GetKeyInterpolation(track.ShapeName, time),
+                    RelativeFrame = 0,
                 });
+            }
+        }
+
+        private void CopySelection()
+        {
+            if (_selectedKeys.IsEmpty) return;
+            var m = _mode.ClipModel;
+            _clipboard.Clear();
+
+            int minFrame = int.MaxValue;
+            int maxFrame = int.MinValue;
+            foreach (var kv in _selectedKeys.ByShape)
+            {
+                foreach (int f in kv.Value)
+                {
+                    if (f < minFrame) minFrame = f;
+                    if (f > maxFrame) maxFrame = f;
+                }
+            }
+            if (minFrame == int.MaxValue) return;
+
+            _clipboardMultiFrame = maxFrame > minFrame;
+            foreach (var kv in _selectedKeys.ByShape)
+            {
+                if (!m.TryGetTrack(kv.Key, out var track)) continue;
+                // KeyTimes のインデックスはカーブのキーインデックスと一致する
+                var times     = track.KeyTimes;
+                int lastFrame = int.MinValue;
+                for (int i = 0; i < times.Length; i++)
+                {
+                    int f = m.TimeToFrame(times[i]);
+                    if (f == lastFrame || !kv.Value.Contains(f)) continue;
+                    lastFrame = f;
+                    _clipboard.Add(new KeyClip
+                    {
+                        Shape         = kv.Key,
+                        Value         = track.Curve[i].value,
+                        Interp        = m.GetKeyInterpolation(kv.Key, times[i]),
+                        RelativeFrame = f - minFrame,
+                    });
+                }
             }
         }
 
@@ -1875,49 +2091,124 @@ namespace DenEmo.UI
         {
             if (_clipboard.Count == 0) return;
             var m = _mode.ClipModel;
-            float pasteTime = m.SnapToFrame(m.CurrentTime);
-            bool first = true;
-            foreach (var e in _clipboard)
+            int baseFrame   = m.TimeToFrame(m.SnapToFrame(m.CurrentTime));
+            int totalFrames = m.TotalFrames;
+
+            var batch   = new List<(string shapeName, float time, float value, InterpolationType interp)>(_clipboard.Count);
+            var pasted  = _clipboardMultiFrame ? new List<(string shape, int frame)>(_clipboard.Count) : null;
+            int skipped = 0;
+
+            for (int i = 0; i < _clipboard.Count; i++)
             {
-                _mode.Editor.RecordKey(e.Shape, pasteTime, e.Value, e.Interp, recordUndo: first);
-                first = false;
+                var e = _clipboard[i];
+                int targetFrame = baseFrame + e.RelativeFrame;
+                if (targetFrame < 0 || targetFrame > totalFrames)
+                {
+                    skipped++;
+                    continue;
+                }
+                batch.Add((e.Shape, m.FrameToTime(targetFrame), e.Value, e.Interp));
+                pasted?.Add((e.Shape, targetFrame));
             }
+
+            if (batch.Count > 0)
+                _mode.Editor.RecordKeysAtTimes(batch, "Paste Keyframes");
+
+            if (skipped > 0)
+                _mode.StatusSink?.Invoke(DenEmoLoc.Tf("status.timeline.pasteSkipped", skipped), 2);
+
+            if (_clipboardMultiFrame && pasted != null && pasted.Count > 0)
+            {
+                ClearSelection();
+                for (int i = 0; i < pasted.Count; i++)
+                    _selectedKeys.Add(pasted[i].shape, pasted[i].frame);
+                UpdateSelectionBadge();
+            }
+
             _mode.Preview.SampleAt(m.CurrentTime);
             RefreshStructure();
             _window.Repaint();
         }
 
+        private InterpolationType? GetUniformSelectionInterp()
+        {
+            var m = _mode.ClipModel;
+            InterpolationType? first = null;
+            foreach (var kv in _selectedKeys.ByShape)
+            {
+                foreach (int f in kv.Value)
+                {
+                    var interp = m.GetKeyInterpolation(kv.Key, m.FrameToTime(f));
+                    if (!first.HasValue) first = interp;
+                    else if (first.Value != interp) return null;
+                }
+            }
+            return first;
+        }
+
         private void ShowKeyContextMenu(string shapeName, float kTime)
         {
             var m = _mode.ClipModel;
+            int frame = m.TimeToFrame(kTime);
+            bool useSelection = _selectedKeys.Contains(shapeName, frame) && _selectedKeys.TotalCount > 0;
+
             var menu = new GenericMenu();
             AddCurrentFrameItems(menu);
             menu.AddSeparator("");
-            menu.AddItem(new GUIContent(DenEmoLoc.T("ui.timeline.menu.delete")), false, () =>
+
+            if (useSelection)
             {
-                _mode.Editor.DeleteKey(shapeName, kTime);
-                _mode.Preview.SampleAt(m.CurrentTime);
-                RefreshStructure();
-                _window.Repaint();
-            });
-            menu.AddSeparator("");
-            menu.AddItem(new GUIContent(DenEmoLoc.T("ui.timeline.menu.copyFrame")), false, () => CopyFrame(kTime));
-            AddPasteItem(menu);
-            menu.AddSeparator("");
-            void AddInterp(string label, InterpolationType interp)
-            {
-                bool cur = m.GetKeyInterpolation(shapeName, kTime) == interp;
-                menu.AddItem(new GUIContent(label), cur, () =>
+                menu.AddItem(new GUIContent(DenEmoLoc.Tf("ui.timeline.menu.deleteSelectedN", _selectedKeys.TotalCount)),
+                    false, DeleteSelectedKeys);
+                menu.AddSeparator("");
+                menu.AddItem(new GUIContent(DenEmoLoc.Tf("ui.timeline.menu.copySelectedN", _selectedKeys.TotalCount)),
+                    false, CopySelection);
+                AddPasteItem(menu);
+                menu.AddSeparator("");
+                var uniform = GetUniformSelectionInterp();
+                void AddSelInterp(string label, InterpolationType interp)
                 {
-                    _mode.Editor.SetKeyInterpolation(shapeName, kTime, interp);
+                    bool cur = uniform.HasValue && uniform.Value == interp;
+                    menu.AddItem(new GUIContent(label), cur, () =>
+                    {
+                        _mode.Editor.SetKeysInterpolation(_selectedKeys, interp);
+                        _mode.Preview.SampleAt(m.CurrentTime);
+                        RefreshStructure();
+                        _window.Repaint();
+                    });
+                }
+                AddSelInterp("Step", InterpolationType.Step);
+                AddSelInterp("Linear", InterpolationType.Linear);
+                AddSelInterp("Ease", InterpolationType.Ease);
+            }
+            else
+            {
+                menu.AddItem(new GUIContent(DenEmoLoc.T("ui.timeline.menu.delete")), false, () =>
+                {
+                    _mode.Editor.DeleteKey(shapeName, kTime);
                     _mode.Preview.SampleAt(m.CurrentTime);
                     RefreshStructure();
                     _window.Repaint();
                 });
+                menu.AddSeparator("");
+                menu.AddItem(new GUIContent(DenEmoLoc.T("ui.timeline.menu.copyFrame")), false, () => CopyFrame(kTime));
+                AddPasteItem(menu);
+                menu.AddSeparator("");
+                void AddInterp(string label, InterpolationType interp)
+                {
+                    bool cur = m.GetKeyInterpolation(shapeName, kTime) == interp;
+                    menu.AddItem(new GUIContent(label), cur, () =>
+                    {
+                        _mode.Editor.SetKeyInterpolation(shapeName, kTime, interp);
+                        _mode.Preview.SampleAt(m.CurrentTime);
+                        RefreshStructure();
+                        _window.Repaint();
+                    });
+                }
+                AddInterp("Step", InterpolationType.Step);
+                AddInterp("Linear", InterpolationType.Linear);
+                AddInterp("Ease", InterpolationType.Ease);
             }
-            AddInterp("Step", InterpolationType.Step);
-            AddInterp("Linear", InterpolationType.Linear);
-            AddInterp("Ease", InterpolationType.Ease);
             menu.ShowAsContext();
         }
 
@@ -1927,12 +2218,20 @@ namespace DenEmo.UI
             if (_mode.ClipModel.Clip == null) return;
             var menu = new GenericMenu();
             AddCurrentFrameItems(menu);
+            if (!_selectedKeys.IsEmpty)
+            {
+                menu.AddSeparator("");
+                menu.AddItem(new GUIContent(DenEmoLoc.Tf("ui.timeline.menu.deleteSelectedN", _selectedKeys.TotalCount)),
+                    false, DeleteSelectedKeys);
+                menu.AddItem(new GUIContent(DenEmoLoc.Tf("ui.timeline.menu.copySelectedN", _selectedKeys.TotalCount)),
+                    false, CopySelection);
+            }
             menu.AddSeparator("");
             AddPasteItem(menu);
             menu.ShowAsContext();
         }
 
-        /// <summary>現在フレームへのキー一括追加・一括削除。すべての右クリックメニューの先頭に置く。</summary>
+        /// <summary>現在フレームへのキー一括追加・未登録初期値追加・一括削除。すべての右クリックメニューの先頭に置く。</summary>
         private void AddCurrentFrameItems(GenericMenu menu)
         {
             var m = _mode.ClipModel;
@@ -2000,6 +2299,8 @@ namespace DenEmo.UI
             if (!_active || _root == null || _mode?.ClipModel?.Clip == null) return;
             if (evt.altKey || evt.shiftKey) return;
             if (IsTextInputFocused()) return;
+            // ドラッグ中の削除・ペースト・シークは、移動の Undo 確定と競合するため受け付けない
+            if (_draggingKey || _marqueePending || _marqueeActive) return;
 
             var m = _mode.ClipModel;
             bool ctrl = evt.ctrlKey || evt.commandKey;
@@ -2017,18 +2318,39 @@ namespace DenEmo.UI
 
                 case KeyCode.Delete    when !ctrl:
                 case KeyCode.Backspace when !ctrl:
-                    // ショートカットからの削除は確認ダイアログを出さない（Undo で戻せる）
-                    handled = m.HasAnyKeyframeAt(m.CurrentTime);
-                    if (handled) DeleteFrameKeys(m.SnapToFrame(m.CurrentTime), confirm: false);
+                    // 選択があれば選択キーを削除、無ければ従来どおり現在フレームの全キーを削除（Undo 可）
+                    if (!_selectedKeys.IsEmpty)
+                    {
+                        DeleteSelectedKeys();
+                    }
+                    else
+                    {
+                        handled = m.HasAnyKeyframeAt(m.CurrentTime);
+                        if (handled) DeleteFrameKeys(m.SnapToFrame(m.CurrentTime), confirm: false);
+                    }
                     break;
 
                 case KeyCode.C when ctrl:
-                    CopyFrame(m.SnapToFrame(m.CurrentTime));
+                    if (!_selectedKeys.IsEmpty) CopySelection();
+                    else                        CopyFrame(m.SnapToFrame(m.CurrentTime));
                     break;
 
                 case KeyCode.V when ctrl:
                     handled = _clipboard.Count > 0;
                     if (handled) PasteAtCurrent();
+                    break;
+
+                case KeyCode.A when ctrl:
+                    SelectAllKeys();
+                    break;
+
+                case KeyCode.Escape when !ctrl:
+                    handled = !_selectedKeys.IsEmpty;
+                    if (handled)
+                    {
+                        ClearSelection();
+                        MarkTimeDirty();
+                    }
                     break;
 
                 default: handled = false; break;
@@ -2070,6 +2392,7 @@ namespace DenEmo.UI
             if (cs.TryGetValue(TextSecondaryProp, out var ts)) _cTextSecond = ts;
             if (cs.TryGetValue(Surface2Prop, out var s2)) _cSurface2 = s2;
             if (cs.TryGetValue(WarningProp, out var wn)) _cWarning = wn;
+            if (cs.TryGetValue(SelectionBorderProp, out var sb)) _cSelectionBorder = sb;
             MarkAllDirty();
         }
 

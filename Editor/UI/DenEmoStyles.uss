@@ -381,6 +381,25 @@
     right: 0;
 }
 
+.dennoko-root .dennoko-tl-marquee {
+    position: absolute;
+    background-color: var(--dennoko-selection-bg);
+    border-width: 1px;
+    border-color: var(--dennoko-selection-border);
+}
+
+.dennoko-root .dennoko-tl-selection-badge {
+    flex-shrink: 0;
+    margin-right: 6px;
+    padding: 1px 6px;
+    border-radius: 3px;
+    font-size: 10px;
+    color: var(--dennoko-text-primary);
+    background-color: var(--dennoko-selection-bg);
+    border-width: 1px;
+    border-color: var(--dennoko-selection-border);
+}
+
 .dennoko-root .dennoko-tl-left {
     flex-shrink: 0;
     position: relative;
@@ -556,6 +575,12 @@
     -unity-text-align: middle-center;
     color: var(--dennoko-text-tertiary);
     cursor: slide-arrow;
+    border-radius: 2px;
+}
+
+.dennoko-root .dennoko-tl-action-handle--selected {
+    background-color: var(--dennoko-selection-bg);
+    color: var(--dennoko-selection-border);
 }
 
 /* ─── FX モード（アバターへ適用） ────────────────────────── */
