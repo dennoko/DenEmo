@@ -326,18 +326,20 @@ One track row appears for each shape key that has at least one keyframe. Each ro
   | Menu item | Action |
   |-----------|--------|
   | Insert Keys at Current Frame (N visible) | Inserts keys at the current playhead time for all N shape keys currently listed, using their current values. Works whether or not REC is on; when a search or filter is active only the visible shape keys are affected (N is that count) |
+  | Add Default Keys for Visible Unkeyed Shapes (Frame 0, N) | Inserts base-value keys at frame 0 only for visible shape keys that have no track yet in the clip, without touching existing tracks. If any base values are non-zero, prompts to choose between base values or all 0 (useful for Write Defaults OFF) |
   | Delete All Keys at Current Frame | Deletes the keys of every track at the current playhead time after confirmation. Greyed out when there is no key at that time |
-  | Delete | Removes that keyframe |
-  | Copy frame | Copies the value and interpolation of all tracks at that frame to the DenEmo internal clipboard |
-  | Paste at current time | Pastes clipboard contents at the current playhead position (greyed out when empty) |
-  | Step / Linear / Ease | Changes the interpolation of that single keyframe |
+  | Delete / Delete Selected Keys (N) | Removes that keyframe (or all selected keyframes) |
+  | Copy frame / Copy Selected Keys (N) | Copies all tracks at that frame (or all selected keys with relative frame offsets) to the DenEmo internal clipboard |
+  | Paste at current time | Pastes clipboard contents starting at the current playhead position (supports multi-frame paste; keys beyond clip end are skipped) |
+  | Step / Linear / Ease | Changes the interpolation of that keyframe (or all selected keyframes) |
 
-- **Right-click on empty timeline area** - right-clicking the ruler, the scrubber, the frame move handle row, or any part of a track that is not a diamond shows a menu with "Insert Keys at Current Frame", "Delete All Keys at Current Frame" and "Paste at current time". The ruler and scrubber stay right-clickable even when there are no tracks yet, so you can always reach the bulk insert
+- **Multi-select and batch move** — Select multiple keyframes across frames and tracks using `Ctrl/Cmd + Click` (toggle), `Shift + Click` (rectangular range), marquee drag on empty track space, or `Ctrl+A` (select all). Dragging any selected key moves the whole selection rigidly while preserving internal frame spacing and stopping before stationary keys or clip bounds. A badge in the timeline header shows the selection count. Press `Esc` or click empty space to clear selection.
+- **Right-click on empty timeline area** - right-clicking the ruler, the scrubber, the frame move handle row, or any part of a track that is not a diamond shows a menu with "Insert Keys at Current Frame", "Add Default Keys for Visible Unkeyed Shapes", "Delete All Keys at Current Frame", and "Paste at current time". The ruler and scrubber stay right-clickable even when there are no tracks yet, so you can always reach the bulk insert
 
 The label column width can be resized by dragging the vertical divider between the label and the track area.
 
 **Frame move handle row (bottom)**
-Below all tracks, a `↔` drag handle appears at each frame that has keys. Drag a handle left or right to move all keyframes at that frame - across every track - to another frame. If another key blocks the way, the move stops just before it and the blocking key flashes briefly.
+Below all tracks, a `↔` drag handle appears at each frame that has keys. Drag a handle left or right to move all keyframes at that frame - across every track - to another frame. You can also `Ctrl/Cmd + Click` or `Shift + Click` handles to select multiple frames and drag them together. If another key blocks the way, the move stops just before it and the blocking key flashes briefly.
 
 > Example: to record the current pose of every shape at a specific frame with REC off, move the scrubber to that frame, right-click the timeline and choose "Insert Keys at Current Frame". A single `Ctrl+Z` undoes the whole insert.
 
@@ -355,9 +357,11 @@ While a shape key slider has focus, `←` / `→` are left to the slider for val
 | `→` | Step one frame forward |
 | `,` | Jump to previous keyframe |
 | `.` | Jump to next keyframe |
-| `Delete` / `Backspace` | Delete all keyframes at the current frame (no confirmation, Undo supported) |
-| `Ctrl+C` | Copy all keyframes at the current frame (values + interpolation) to clipboard |
-| `Ctrl+V` | Paste clipboard keyframes at the current frame (overwrites existing keys, Undo supported) |
+| `Delete` / `Backspace` | Delete selected keyframes (or all keyframes at the current frame when nothing is selected; no confirmation, Undo supported) |
+| `Ctrl+C` | Copy selected keyframes (or all keyframes at the current frame) with values, interpolation, and relative frame offsets |
+| `Ctrl+V` | Paste clipboard keyframes starting at the current frame (overwrites existing keys, Undo supported) |
+| `Ctrl+A` | Select all keyframes in the clip |
+| `Esc` | Clear keyframe selection |
 
 **Copy & Paste** - there are two equivalent ways to copy and paste keyframe values:
 
