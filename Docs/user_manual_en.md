@@ -138,7 +138,7 @@ Shape keys are automatically grouped by name prefix (e.g., all `mouth_*` keys fo
 
 ### Snapshot (Snap / Restore)
 
-These buttons sit on the right of the shape key list header. **Snap** saves the current slider values for all shape keys to memory. **Restore** instantly reverts all sliders to that saved state.
+These buttons sit on the right of the shape key list header. **Snap** saves the current values of all sliders for each target mesh. **Restore** returns the sliders to the saved values. Saved values are kept after Unity is restarted, except in unsaved scenes.
 
 > Example: You have a complex expression dialed in. Press Snap, then experiment freely. If the experiment fails, Restore brings back the working state in one click.
 
